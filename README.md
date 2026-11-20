@@ -10,7 +10,7 @@
 
 ## 安装
 
-`Releases/BMFreeMusic-1.3.0.apk` — 0.62 MB，包名 `com.bmfreemusic.app`，Android 6.0+（minSdk 23 / targetSdk 34）。
+`Releases/BMFreeMusic-1.2.2.apk` — 0.61 MB，包名 `com.bmfreemusic.app`，Android 6.0+（minSdk 23 / targetSdk 34）。
 
 传到手机点击安装，允许「安装未知来源应用」。
 
@@ -80,6 +80,12 @@ APK 内置一个用 Java 写的迷你 HTTP 服务器（`android/java/.../LocalSe
 
 **数据** 双通道持久化，重启不丢。
 
+**桌面歌词** 悬浮窗只显示当前一句歌词，无背景、可调颜色与透明度。默认不接收触摸，绝不挡住下层应用点击；需要拖动时在设置里单独打开（可拖动就意味着会接收触摸）。
+
+**亮暗双主题 + 强调色** 跟随系统或手动切换，另有 7 套强调色（蓝/红/绿/紫/橙/青/粉）。切换只换设计令牌，组件代码不动。
+
+**开屏页** 可选图片或视频，自定义时长与静音。
+
 ---
 
 ## 目录结构
@@ -87,12 +93,8 @@ APK 内置一个用 Java 写的迷你 HTTP 服务器（`android/java/.../LocalSe
 ```
 BMFreeMusic/
 ├── index.html                 应用外壳
-├── start.bat                  Windows 一键启动
-├── manifest.webmanifest       PWA 清单
-├── sw.js                      Service Worker（只缓存外壳）
-├── server/
-│   ├── index.js               静态服务 + 反代 + 流代理
-│   └── aggregator.js          歌曲宝 / 下歌宝 / 歌曲海 适配
+├── latest.json                更新检查用的版本描述
+├── android/assets/            打包进 APK 的前端副本（与 src/ 同步）
 ├── scripts/
 │   ├── check-sources.mjs      音源自检
 │   ├── push-to-github.sh      推送到 GitHub
@@ -125,17 +127,22 @@ BMFreeMusic/
         │   ├── theme.js       主题
         │   ├── jobs.js        后台任务
         │   ├── playfail.js    失败标记
+        │   ├── ranking.js     变体识别 + 去重 + 偏好源排序
         │   └── util.js
         ├── api/
         │   ├── gateway.js     走本地代理
         │   ├── sources.js     九个音源的适配
+        │   ├── update.js      检查更新（代理 + 镜像）
         │   └── wiki.js        歌手简介
         ├── ui/
         │   ├── icons.js       Material Symbols
         │   ├── components.js  曲目行 / 磁贴 / 对话框
         │   ├── artistbio.js   简介弹窗
+        │   ├── taskbar.js     顶部后台任务进度条
+        │   ├── desklyrics.js  桌面歌词
+        │   ├── splash.js      开屏页
         │   └── toast.js
-        └── views/             八个页面 + 全屏播放
+        └── views/             九个页面 + 全屏播放
 ```
 
 ---
@@ -293,7 +300,7 @@ curl "http://127.0.0.1:5173/api/aggr/play?site=gequbao&id=4190"
 - 上游接口都是非公开的，随时可能变更；`check-sources.mjs` 就是为这种情况准备的。
 - **维基百科在部分网络下不可达**，这时简介会显示百度百科的内容，来源标注在卡片底部。
 - 咪咕只做搜索补全，音频地址需额外鉴权，播放自动降级。
-- 聚合站依赖 HTML 解析，页面结构改动会导致失效——改 `server/aggregator.js` 里的正则即可。
+- 聚合站依赖 HTML 解析，页面结构改动会导致失效——改 `android/java/com/bmfreemusic/app/Aggregator.java` 里的正则即可。
 - 酷我部分曲目拿不到封面，显示占位图。
 - B 站搜索偶尔返回 `-412 banned`，属于上游风控。
 - 音乐版权归各平台所有，本项目只做聚合与播放，不存储任何音频文件。
