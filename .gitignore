@@ -38,3 +38,13 @@ desktop.ini
 # 用户的需求草稿文件，不入库
 更新.txt
 新版本改进建议.txt
+
+# ---------- 桌面版（Windows x86）构建产物 ----------
+/x86/*
+!/x86/README.md
+/desktop/build/
+/BMFreeMusic-x86-*.zip
+
+# ---------- 宣传片 ----------
+promo/frames/
+promo/*.mp4
