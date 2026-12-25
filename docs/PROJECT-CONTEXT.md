@@ -475,14 +475,16 @@ GIT_SSH_COMMAND="ssh -i ~/.ssh/bmfm_deploy -o IdentitiesOnly=yes" git push origi
 
 ### 版本历史（标签）
 - v1.1.0 / v1.2.0 / v1.2.1：早期功能成型
-- v1.2.2（code 161）：桌面歌词触摸穿透 + 样式可调、代理扩充、歌单解析修复 —— **当前发行版**
+- v1.2.2（code 161）：桌面歌词触摸穿透 + 样式可调、代理扩充、歌单解析修复 —— **上一发行版**（2026-11-20），GitHub 上的旧 release
 - 开发中用过 v1.3.0 / v1.4.0 / v1.5.0 / v1.6.0 编号，后统一回退到 1.2.2 对外发布
+- **v2.0.0（code 200，2026-12-26）—— 当前发行版，重大更新**：继 v1.2.2 之后的首个正式版本。界面整体重做（Apple HIG 风格）、搜索一首歌一行多平台来源、试听片段自动换源、新增 Hi 歌曲音源、外语歌词 Bing 自动翻译、歌词拖到中央点击跳转、动效放慢、修复 v1.2.2 问题清单 16 项。未 push 前远端 latest.json 还是旧值。
 
 ### Releases 目录
-只保留当前版本：`BMFreeMusic-1.2.2.apk`、`BMFreeMusic-1.2.2-source.zip`、`SHA256SUMS.txt`、`release-notes.md`。
+只保留当前版本：`BMFreeMusic-2.0.0.apk`、`BMFreeMusic-2.0.0-source.zip`、`SHA256SUMS-2.0.0.txt`、`release-notes.md`。
 sha256：
-- apk `f23024979425c7b8740f515a057b2258dcec34405ab5c5df18b595b67f01787e`
-- source.zip `ee566c26d7bea7a0b69d01aee4a2f7b3a45cb7f75bb5a3f451880873e8fc887d`
+- apk `168b00262704f218dda6740e871d4ca35dbb2c02a7f9b872d0558b2b718b86b4`（655312 字节）
+- source.zip `d360098381bcb82300151779a187d25ec4d51db9a54d7a419c720999665c1e28`（1968255 字节，111 个文件，由 `git archive --format=zip -o Releases/BMFreeMusic-2.0.0-source.zip HEAD` 生成，不含 apk/zip/keystore 之外的忽略项）
+- 旧版本（1.2.2–1.5.0）的二进制产物在本地已被清掉，只存在于 GitHub 旧 release 上。
 
 ---
 
