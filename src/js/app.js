@@ -1207,6 +1207,8 @@ function boot() {
   try { store.tryRestoreFromNative(); } catch { /* noop */ }
 
   initTheme();              // 主题切换按钮要操作已存在的 svg
+  // 动效开关：启动时按设置决定是否关闭动画
+  document.documentElement.classList.toggle('no-anim', store.settings.animations === false);
   renderRail();
   initTopbar();
   initPlaybar();

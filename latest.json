@@ -1,8 +1,8 @@
 {
-  "version": "1.4.0",
-  "versionCode": 170,
-  "apk": "https://github.com/90dzdbm/BMFreeMusic/releases/download/v1.4.0/BMFreeMusic-1.4.0.apk",
-  "size": 651140,
-  "sha256": "95dd88e5c2a0c7cca728874d5e18854261e60d26e1cb9537a02b967350103778",
-  "notes": "搜索一首歌一行、多平台来源角标；试听片段自动换源；歌单体检自动换源；新增 Hi歌曲 音源；修复 16 项问题"
+    "version":  "1.5.0",
+    "versionCode":  180,
+    "apk":  "https://github.com/90dzdbm/BMFreeMusic/releases/download/v1.5.0/BMFreeMusic-1.5.0.apk",
+    "size":  655312,
+    "sha256":  "239f996c07c9edb745efb7223c15e4d99aea8899b2db6f6c4f00842a8db26bba",
+    "notes":  "歌词页可拖动歌词到屏幕中央后点右侧按钮跳转；外语歌词自动翻译为中文（Bing）；胶囊开关跟随主题色；动效更顺滑；进度条跳转后歌词重新居中"
 }

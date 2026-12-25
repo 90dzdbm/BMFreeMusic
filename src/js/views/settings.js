@@ -21,6 +21,7 @@ import { icon } from '../ui/icons.js';
 import { toast, toastSuccess, toastError } from '../ui/toast.js';
 import { deskLyrics } from '../ui/desklyrics.js';
 import { importPlaylistJsonData } from './transfer.js';
+import { player } from '../core/player.js';
 
 const PAGES = [
   { key: 'appearance', label: '外观', desc: '主题、配色、开屏页、播放器样式', icon: 'palette' },
@@ -248,6 +249,19 @@ async function renderAppearance(root) {
             </label>
           </div>
         </div>
+
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">自动翻译外语歌词</div>
+            <div class="setting-row__desc">外语歌词自动显示 Bing 中文翻译；平台自带译文优先</div>
+          </div>
+          <div class="setting-row__control">
+            <label class="switch">
+              <input type="checkbox" id="swTransLyric" ${s.translateLyrics !== false ? 'checked' : ''}>
+              <span class="switch__track"><span class="switch__thumb"></span></span>
+            </label>
+          </div>
+        </div>
       </div>
     </div>`;
 
@@ -324,6 +338,14 @@ async function renderAppearance(root) {
     root.querySelector('#deskDragDesc')?.replaceChildren(
       on ? '可拖动（此时会挡住下层应用的点击）' : '关闭（不接收触摸，绝不挡点击）');
     deskLyrics.applyStyle?.();
+  });
+
+  /* ---- 外语歌词自动翻译（即时对当前曲目生效） ---- */
+  root.querySelector('#swTransLyric')?.addEventListener('change', async (e) => {
+    const on = e.target.checked;
+    store.setSettings({ translateLyrics: on });
+    await player.retranslateLyric?.();
+    toastSuccess(on ? '已开启歌词翻译' : '已关闭歌词翻译');
   });
 
   root.querySelector('#swDeskLyrics')?.addEventListener('change', (e) => {
@@ -793,7 +815,7 @@ async function renderAbout(root) {
           <div class="about-card" style="border:none;padding:0;width:100%">
             <img src="./assets/icon-192.png" alt="" style="border-radius:14px;box-shadow:var(--shadow-1)">
             <div style="flex:1;min-width:0">
-              <div style="font:var(--text-h3);margin-bottom:4px">BM Free Music <span style="color:var(--on-surface-muted);font-weight:400;font-size:13px">v1.4.0</span></div>
+              <div style="font:var(--text-h3);margin-bottom:4px">BM Free Music <span style="color:var(--on-surface-muted);font-weight:400;font-size:13px">v1.5.0</span></div>
               <p style="color:var(--on-surface-muted);font-size:13px;line-height:1.7">
                 多平台聚合音乐播放器 · Apple HIG 设计语言
               </p>

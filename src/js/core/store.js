@@ -84,6 +84,8 @@ const DEFAULT_STATE = {
     deskLyricsDraggable: false,
     // 播放器样式：classic 经典 / minimal 极简
     playerStyle: 'classic',
+    // 外语歌词自动翻译（Bing）
+    translateLyrics: true,
   },
   accounts: {},
   liked: [],

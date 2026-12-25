@@ -184,10 +184,25 @@ public class LocalServer {
         }
 
         try {
+            // 透传前端给的自定义请求头（如 Content-Type: application/json），
+            // headers 在前端是 { "Key": "Value" } 对象，Json 解析后保留的是原始 JSON 文本
+            String[] extra = null;
+            String hdrRaw = p.get("headers");
+            if (hdrRaw != null && hdrRaw.length() > 1) {
+                Map<String, String> hm = Json.parseObject(hdrRaw);
+                if (hm != null && !hm.isEmpty()) {
+                    extra = new String[hm.size() * 2];
+                    int i = 0;
+                    for (Map.Entry<String, String> e : hm.entrySet()) {
+                        extra[i++] = e.getKey();
+                        extra[i++] = e.getValue();
+                    }
+                }
+            }
             Proxy.Result r = Proxy.fetch(url,
                     p.get("referer"), p.get("cookie"),
                     p.getOrDefault("method", "GET"),
-                    p.get("body"), null);
+                    p.get("body"), extra);
             Map<String, String> h = new HashMap<>();
             h.put("content-type", r.contentType == null ? "text/plain; charset=utf-8" : r.contentType);
             writeResponse(out, r.status, h, r.body);

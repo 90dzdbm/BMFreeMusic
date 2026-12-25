@@ -206,6 +206,15 @@ html.no-transition *::after {
   transition: none !important;
 }
 
+html.no-anim *,
+html.no-anim *::before,
+html.no-anim *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
 html.low-end *,
 html.low-end *::before,
 html.low-end *::after {

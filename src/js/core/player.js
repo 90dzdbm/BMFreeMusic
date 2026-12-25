@@ -6,6 +6,7 @@
 
 import { store, Store } from './store.js';
 import { resolveTrack, getLyric, parseLrc } from '../api/sources.js';
+import { translateLines, lyricNeedsTranslation } from '../api/translate.js';
 import { markFailed, clearFailed } from './playfail.js';
 
 class Player {
@@ -205,18 +206,75 @@ class Player {
     try {
       const { lrc, tlyric } = await getLyric(track);
       if (token !== this._resolveToken) return;
+      const lines = parseLrc(lrc);
+      this._mergeTlyric(lines, tlyric);
       this.lyric = {
         raw: lrc,
         tlyric,
-        lines: parseLrc(lrc),
+        lines,
       };
       this.emit('lyric', this.lyric);
+      // 外语歌词且平台没给译文 → 调 Bing 自动翻译（不阻塞播放，失败静默）
+      this._autoTranslateLyric(token);
     } catch {
       // 拉不到歌词也要通知界面，否则会一直停在初始的「…」
       if (token !== this._resolveToken) return;
       this.lyric = { raw: '', tlyric: '', lines: [] };
       this.emit('lyric', this.lyric);
     }
+  }
+
+  /** 把平台自带的翻译歌词（tlyric）按时间轴合并到原歌词行上 → line.trans */
+  _mergeTlyric(lines, tlyric) {
+    if (!tlyric || !lines.length) return;
+    const tlines = parseLrc(tlyric);
+    if (!tlines.length) return;
+    let j = 0;
+    for (const line of lines) {
+      while (j < tlines.length && tlines[j].t < line.t - 80) j++;
+      if (j < tlines.length && Math.abs(tlines[j].t - line.t) <= 80 && tlines[j].text) {
+        line.trans = tlines[j].text;
+      }
+    }
+  }
+
+  /**
+   * 自动翻译外语歌词（Bing）。
+   * 已有平台译文、不是外语、或设置里关掉时直接跳过。
+   */
+  async _autoTranslateLyric(token) {
+    if (store.settings.translateLyrics === false) return;
+    const lyricRef = this.lyric;
+    const lines = lyricRef?.lines || [];
+    if (!lines.length) return;
+    if (lines.some((l) => l.trans)) return;
+    if (!lyricNeedsTranslation(lines)) return;
+    try {
+      const trans = await translateLines(lines);
+      if (token !== this._resolveToken || this.lyric !== lyricRef) return;
+      let any = false;
+      lines.forEach((l, i) => {
+        if (trans[i]) { l.trans = trans[i]; any = true; }
+      });
+      if (!any) return;
+      this.lyric = { ...lyricRef, translated: true, transSource: 'bing' };
+      this.emit('lyric', this.lyric);
+    } catch (e) {
+      // 翻译失败不影响播放，歌词照常显示原文
+      console.warn('[player] 歌词翻译失败', e);
+    }
+  }
+
+  /** 设置里切换「自动翻译外语歌词」后即时生效：先还原平台译文，再按开关决定是否重译 */
+  async retranslateLyric() {
+    const token = this._resolveToken;
+    const lines = this.lyric?.lines || [];
+    if (!lines.length) return;
+    lines.forEach((l) => { delete l.trans; });
+    this._mergeTlyric(lines, this.lyric.tlyric);
+    this.emit('lyric', this.lyric);
+    if (store.settings.translateLyrics === false) return;
+    await this._autoTranslateLyric(token);
   }
 
   /* ---------------- 控制 ---------------- */
@@ -417,6 +475,8 @@ class Player {
     const d = this.audio.duration;
     if (!d || !isFinite(d)) return;
     this.audio.currentTime = Math.max(0, Math.min(d - 0.05, ms / 1000));
+    // 通知界面：进度条 / 歌词跳转后需要立即按新位置重新对齐歌词
+    this.emit('seek', ms);
   }
 
   setVolume(v) {

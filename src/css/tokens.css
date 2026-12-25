@@ -104,13 +104,15 @@
   --elev-2: var(--shadow-2);
   --elev-3: var(--shadow-3);
 
-  /* 动效（Apple 缓动曲线） */
-  --dur-fast: 140ms;
-  --dur-base: 220ms;
-  --dur-slow: 380ms;
+  /* 动效（Apple 缓动曲线；节奏略慢一档，更从容） */
+  --dur-fast: 180ms;
+  --dur-base: 300ms;
+  --dur-slow: 520ms;
+  --dur-xslow: 680ms;
   --ease-standard: cubic-bezier(0.25, 0.1, 0.25, 1);
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-emphasized: cubic-bezier(0.2, 0, 0, 1);
 
   /* 布局尺寸 */
   --sidebar-w: 248px;

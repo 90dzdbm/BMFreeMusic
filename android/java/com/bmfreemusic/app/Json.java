@@ -12,7 +12,7 @@ public final class Json {
 
     private Json() { }
 
-    /** 解析顶层对象，标量值转成字符串；嵌套结构直接跳过 */
+    /** 解析顶层对象，标量值转成字符串；对象/数组保留原始 JSON 文本（供 headers 等透传使用） */
     public static Map<String, String> parseObject(String src) {
         if (src == null) return null;
         Map<String, String> out = new HashMap<>();
@@ -41,7 +41,9 @@ public final class Json {
             if (v == '"') {
                 out.put(key, readString(src, pos));
             } else if (v == '{' || v == '[') {
+                int start = pos[0];
                 skipComposite(src, pos);
+                out.put(key, src.substring(start, pos[0]));
             } else {
                 int start = pos[0];
                 while (pos[0] < n) {

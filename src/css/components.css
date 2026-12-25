@@ -608,7 +608,7 @@ select.input {
   box-shadow: 0 2px 5px rgba(0, 0, 0, 0.2), 0 0.5px 1px rgba(0, 0, 0, 0.15);
   transition: transform var(--dur-base) var(--ease-spring);
 }
-.switch input:checked + .switch__track { background: var(--green); }
+.switch input:checked + .switch__track { background: var(--accent-fill); }
 .switch input:checked + .switch__track .switch__thumb { transform: translateX(20px); }
 .switch input:focus-visible + .switch__track {
   outline: 2.5px solid var(--accent);

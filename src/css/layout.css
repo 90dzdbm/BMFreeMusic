@@ -224,10 +224,10 @@
   max-width: 1360px;
   margin: 0 auto;
   padding: var(--sp-6) clamp(var(--sp-4), 3vw, var(--sp-8)) var(--sp-12);
-  animation: bmfm-fade-in var(--dur-base) var(--ease-out);
+  animation: bmfm-fade-in var(--dur-slow) var(--ease-emphasized);
 }
-.view.is-forward { animation: bmfm-rise var(--dur-base) var(--ease-out); }
-.view.is-back { animation: bmfm-fade-in var(--dur-base) var(--ease-out); }
+.view.is-forward { animation: bmfm-rise var(--dur-slow) var(--ease-emphasized); }
+.view.is-back { animation: bmfm-fade-in var(--dur-slow) var(--ease-emphasized); }
 
 /* ---------- 底部迷你播放器（Liquid Glass） ---------- */
 .playbar {

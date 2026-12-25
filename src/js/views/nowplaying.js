@@ -20,6 +20,9 @@ let layer = null;
 let offs = [];
 let expanded = false;
 let lastIdx = -2;
+let scrollAnim = 0;
+let centerTimer = 0;
+let lastCentered = -1;
 
 export function isOpen() {
   return !!layer;
@@ -91,6 +94,8 @@ export function openNowPlaying() {
 
 export function closeNowPlaying() {
   if (!layer) return;
+  stopAutoScroll();
+  clearTimeout(centerTimer);
   layer.remove();
   layer = null;
   expanded = false;
@@ -132,11 +137,35 @@ function bind() {
     toastMini($('#npRepeat'), mode === 'one' ? '单曲循环' : mode === 'all' ? '列表循环' : '不循环');
   });
 
-  // 点歌词 → 展开 / 收起
-  $('#npLyrics').addEventListener('click', toggleLyrics);
-  $('#npLyrics').addEventListener('keydown', (e) => {
+  // 点歌词 → 展开 / 收起；点歌词行右侧按钮 → 跳到该句
+  const box = $('#npLyrics');
+  box.addEventListener('click', (e) => {
+    const jump = e.target.closest('.np-lyric-jump');
+    if (jump) {
+      e.stopPropagation();
+      const line = jump.closest('.np-lyric-line');
+      const i = Number(line?.dataset.i);
+      const lines = player.lyric?.lines || [];
+      if (Number.isInteger(i) && lines[i]) {
+        stopAutoScroll();
+        player.seek(lines[i].t);
+        lastIdx = i;
+        paintActive(i);
+        centerLine(i);
+      }
+      return;
+    }
+    toggleLyrics();
+  });
+  box.addEventListener('keydown', (e) => {
+    if (e.target !== box) return;
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleLyrics(); }
   });
+  // 用户手动滑动时让出控制权：停止自动滚动，滚动停下后检测居中行
+  box.addEventListener('wheel', stopAutoScroll, { passive: true });
+  box.addEventListener('touchstart', stopAutoScroll, { passive: true });
+  box.addEventListener('pointerdown', stopAutoScroll);
+  box.addEventListener('scroll', onLyricScroll, { passive: true });
   // 收起时点封面区域也能回来
   $('#npArt').addEventListener('click', () => {
     if (expanded) toggleLyrics();
@@ -159,6 +188,9 @@ function bind() {
   offs.push(player.on('time', onTime));
   offs.push(player.on('lyric', () => renderLyric(player.lyric)));
   offs.push(player.on('volume', syncVolume));
+  offs.push(player.on('seek', onSeek));
+  window.addEventListener('resize', onResize);
+  offs.push(() => window.removeEventListener('resize', onResize));
 }
 
 /* ==========================================================================
@@ -179,11 +211,122 @@ function toggleLyrics() {
   layer.querySelector('#npLabel').textContent = expanded ? '全部歌词' : '正在播放';
 
   lastIdx = -2;
+  lastCentered = -1;
   renderLyric(player.lyric);
   onTime({
     current: player.audio.currentTime * 1000,
     duration: (player.audio.duration || 0) * 1000,
   });
+}
+
+/** 滚动容器半高垫片：首行与末行也能滚到容器正中 */
+function updateLyricPad() {
+  const box = layer?.querySelector('#npLyrics');
+  if (!box) return;
+  box.style.setProperty('--np-lyric-pad', `${Math.max(0, box.clientHeight / 2)}px`);
+}
+
+function stopAutoScroll() {
+  if (scrollAnim) cancelAnimationFrame(scrollAnim);
+  scrollAnim = 0;
+  layer?.querySelector('#npLyrics')?.classList.remove('is-auto-scrolling');
+}
+
+/**
+ * 把第 idx 行滚到容器垂直正中（按行实际高度算，译文/换行也准）。
+ * 用 rAF 自己缓动：原生 scrollTo smooth 在逐次 timeupdate 重定位时会被打断。
+ */
+function centerLine(idx, { smooth = true } = {}) {
+  const box = layer?.querySelector('#npLyrics');
+  if (!box) return;
+  const cur = box.children[idx];
+  if (!cur) return;
+  const boxRect = box.getBoundingClientRect();
+  const curRect = cur.getBoundingClientRect();
+  if (!box.clientHeight) return;
+  const lineTop = curRect.top - boxRect.top + box.scrollTop;
+  const max = Math.max(0, box.scrollHeight - box.clientHeight);
+  const target = Math.max(0, Math.min(max, lineTop - (box.clientHeight - curRect.height) / 2));
+  stopAutoScroll();
+  const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+  if (!smooth || reduce || store.settings.animations === false) {
+    box.scrollTop = target;
+    detectCenter();
+    return;
+  }
+  const from = box.scrollTop;
+  const dist = target - from;
+  if (Math.abs(dist) < 2) {
+    box.scrollTop = target;
+    detectCenter();
+    return;
+  }
+  const dur = Math.min(900, Math.max(340, 280 + Math.abs(dist) * 0.35));
+  const start = performance.now();
+  const ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+  box.classList.add('is-auto-scrolling');
+  const tick = (now) => {
+    const p = Math.min(1, (now - start) / dur);
+    box.scrollTop = from + dist * ease(p);
+    if (p < 1) {
+      scrollAnim = requestAnimationFrame(tick);
+    } else {
+      scrollAnim = 0;
+      box.classList.remove('is-auto-scrolling');
+      detectCenter();
+    }
+  };
+  scrollAnim = requestAnimationFrame(tick);
+}
+
+/** 找出最靠近容器垂直中线的那一行，给它挂上「跳转」按钮 */
+function detectCenter() {
+  const box = layer?.querySelector('#npLyrics');
+  if (!box || !expanded) return;
+  const boxRect = box.getBoundingClientRect();
+  const mid = boxRect.top + boxRect.height / 2;
+  const kids = box.children;
+  let best = -1;
+  let bestDist = Infinity;
+  for (let i = 0; i < kids.length; i++) {
+    const r = kids[i].getBoundingClientRect();
+    const d = Math.abs((r.top + r.height / 2) - mid);
+    if (d < bestDist) { bestDist = d; best = i; }
+  }
+  if (bestDist > box.clientHeight * 0.3) best = -1;
+  if (best === lastCentered) return;
+  lastCentered = best;
+  for (let i = 0; i < kids.length; i++) kids[i].classList.toggle('is-jumpable', i === best);
+}
+
+function onLyricScroll() {
+  if (!expanded || scrollAnim) return;
+  clearTimeout(centerTimer);
+  centerTimer = setTimeout(detectCenter, 90);
+}
+
+function onSeek() {
+  if (!layer) return;
+  lastIdx = -2;
+  lastCentered = -1;
+  onTime({
+    current: player.audio.currentTime * 1000,
+    duration: (player.audio.duration || 0) * 1000,
+  });
+}
+
+function onResize() {
+  if (!layer || !expanded) return;
+  updateLyricPad();
+  centerLine(Math.max(0, player.currentLyricIndex()), { smooth: false });
+}
+
+function paintActive(idx) {
+  const box = layer?.querySelector('#npLyrics');
+  if (!box) return;
+  const prev = box.querySelector('.np-lyric-line.is-active');
+  if (prev && prev !== box.children[idx]) prev.classList.remove('is-active');
+  box.children[idx]?.classList.add('is-active');
 }
 
 function renderLyric(lyr) {
@@ -198,19 +341,29 @@ function renderLyric(lyr) {
   }
 
   if (expanded) {
+    stopAutoScroll();
+    clearTimeout(centerTimer);
+    lastCentered = -1;
     box.innerHTML = lines
-      .map((l, i) => `<p class="np-lyric-line" data-i="${i}">${esc(l.text)}</p>`)
+      .map((l, i) => {
+        const trans = l.trans
+          ? `<span class="np-lyric-trans">${esc(l.trans)}</span>`
+          : '';
+        return `<p class="np-lyric-line" data-i="${i}">` +
+          `<span class="np-lyric-text">${esc(l.text)}</span>${trans}` +
+          `<button class="np-lyric-jump" type="button" title="跳转到这一句" aria-label="跳转到这一句">${icon('locate')}</button>` +
+          `</p>`;
+      })
       .join('');
-    // 立即定位到当前行，避免展开瞬间从第一行跳
+    updateLyricPad();
+    // 立即定位到当前行正中，避免展开瞬间从第一行跳
     const idx = Math.max(0, player.currentLyricIndex());
-    const cur = box.children[idx];
-    if (cur) {
-      cur.classList.add('is-active');
-      box.scrollTop = cur.offsetTop - box.clientHeight * 0.45;
-      lastIdx = idx;
-    }
+    paintActive(idx);
+    lastIdx = idx;
+    centerLine(idx, { smooth: false });
   } else {
     lastIdx = -2;
+    lastCentered = -1;
     paintWindow();
   }
 }
@@ -227,7 +380,10 @@ function paintWindow() {
     const i = idx + d;
     const text = (i >= 0 && i < lines.length) ? lines[i].text : '';
     const cls = d === 0 ? 'is-active' : '';
-    return `<p class="np-lyric-line ${cls}">${text ? esc(text) : '&nbsp;'}</p>`;
+    const trans = (d === 0 && lines[i]?.trans)
+      ? `<span class="np-lyric-trans">${esc(lines[i].trans)}</span>`
+      : '';
+    return `<p class="np-lyric-line ${cls}"><span class="np-lyric-text">${text ? esc(text) : '&nbsp;'}</span>${trans}</p>`;
   });
   box.innerHTML = cells.join('');
   lastIdx = idx;
@@ -251,16 +407,9 @@ function onTime({ current, duration }) {
 
   if (expanded) {
     if (idx === lastIdx) return;
-    const box = layer.querySelector('#npLyrics');
-    const prev = box.querySelector('.np-lyric-line.is-active');
-    prev?.classList.remove('is-active');
-    const cur = box.children[idx];
-    if (cur) {
-      cur.classList.add('is-active');
-      const top = cur.offsetTop - box.clientHeight * 0.45;
-      box.scrollTo({ top, behavior: 'smooth' });
-    }
     lastIdx = idx;
+    paintActive(idx);
+    centerLine(idx);
   } else if (idx !== lastIdx) {
     paintWindow();
   }

@@ -140,6 +140,11 @@ public final class Proxy {
         conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
         if (referer != null && !referer.isEmpty()) conn.setRequestProperty("Referer", referer);
         if (cookie != null && !cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
+        if (postBody != null && !postBody.isEmpty()) {
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
+        }
+        // 自定义头放在默认 Content-Type 之后，允许覆盖（Bing 翻译需要 application/json）
         if (extraPairs != null) {
             for (int i = 0; i + 1 < extraPairs.length; i += 2) {
                 if (extraPairs[i] != null && extraPairs[i + 1] != null) {
@@ -149,8 +154,6 @@ public final class Proxy {
         }
 
         if (postBody != null && !postBody.isEmpty()) {
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
             byte[] data = postBody.getBytes("UTF-8");
             conn.setFixedLengthStreamingMode(data.length);
             OutputStream os = conn.getOutputStream();
