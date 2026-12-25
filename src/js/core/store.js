@@ -14,6 +14,7 @@ export const SOURCES = {
   gequbao: { name: '歌曲宝', short: '歌曲宝', color: '#31c27c', logo: '宝', aggregator: true },
   xiagebao: { name: '下歌宝', short: '下歌宝', color: '#0aa1ed', logo: '下', aggregator: true },
   gequhai: { name: '歌曲海', short: '歌曲海', color: '#2b6cb0', logo: '海', aggregator: true },
+  higequ: { name: 'Hi 歌曲', short: 'Hi歌曲', color: '#a05a2c', logo: 'Hi' },
   local: { name: '本地文件', short: '本地', color: '#0b57d0', logo: '本' },
 };
 
@@ -55,7 +56,7 @@ const DEFAULT_STATE = {
     muted: false,
     repeat: 'off',          // off | all | one
     shuffle: false,
-    enabledSources: ['netease', 'qq', 'kugou', 'kuwo', 'migu', 'bilibili', 'gequbao', 'xiagebao', 'gequhai'],
+    enabledSources: ['netease', 'qq', 'kugou', 'kuwo', 'migu', 'bilibili', 'higequ', 'gequbao', 'xiagebao', 'gequhai'],
     autoNext: true,
     searchLimit: 30,
     proxyPrefix: '/api',
@@ -66,8 +67,10 @@ const DEFAULT_STATE = {
     prefSources: [],
     // 偏好的曲风：随便听听按这些关键词抓歌
     prefGenres: [],
-    // 已下载到本机的曲目索引：key -> {name, path, savedAt}
+    // 已下载到本机的曲目索引（仅下载成功且文件确认存在的）
     downloads: [],
+    // 正在下载中的任务（确认成功后才移入 downloads）
+    downloadTasks: [],
     // 上次检查更新的时间戳，避免每次启动都请求
     lastUpdateCheck: 0,
     // 全屏播放页样式：blur 模糊封面 / gradient 渐变 / plain 纯色
@@ -79,12 +82,6 @@ const DEFAULT_STATE = {
     deskLyricsColor: '#ffffff',
     deskLyricsAlpha: 0.9,
     deskLyricsDraggable: false,
-    // 开屏页
-    splashEnabled: false,
-    splashMedia: '',        // 图片或视频的 URL/文件名
-    splashType: 'image',    // image | video
-    splashDuration: 2.5,    // 秒
-    splashMuted: true,      // 视频静音
     // 播放器样式：classic 经典 / minimal 极简
     playerStyle: 'classic',
   },
@@ -159,14 +156,29 @@ function load() {
 
   if (!best) return structuredClone(DEFAULT_STATE);
   try {
-    return deepMerge(structuredClone(DEFAULT_STATE), best);
+    return migrate(deepMerge(structuredClone(DEFAULT_STATE), best));
   } catch (e) {
     console.warn('[store] 数据损坏，使用默认状态', e);
     return structuredClone(DEFAULT_STATE);
   }
 }
 
-class Store {
+/**
+ * 版本迁移：老用户的状态里补上新增的音源（只补一次，之后用户自己关掉不会再被打开）。
+ */
+function migrate(state) {
+  if (!state || typeof state !== 'object') return state;
+  const s = state.settings;
+  if (s && Array.isArray(s.enabledSources) && !state._migSources) {
+    state._migSources = true;
+    for (const k of ['higequ']) {
+      if (SOURCES[k] && !s.enabledSources.includes(k)) s.enabledSources.push(k);
+    }
+  }
+  return state;
+}
+
+export class Store {
   constructor() {
     this.state = load();
     this._listeners = new Map();
@@ -202,7 +214,7 @@ class Store {
     if (nativeSaved <= localSaved) return false;
 
     try {
-      this.state = deepMerge(structuredClone(DEFAULT_STATE), native);
+      this.state = migrate(deepMerge(structuredClone(DEFAULT_STATE), native));
     } catch {
       return false;
     }
@@ -451,24 +463,153 @@ class Store {
     };
   }
 
+  /** 识别导入文件类型：'backup' 全量备份 | 'playlist' 单歌单 | 'invalid' 不认识的格式 */
+  classifyImport(data) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return 'invalid';
+    const backupKeys = ['playlists', 'liked', 'settings', 'accounts', 'recent', 'recentSearches', 'queue', 'stats'];
+    if (backupKeys.some((k) => data[k] !== undefined)) {
+      // 单歌单导出格式是 { name, tracks, ... }，不含上述备份字段，不会被误判
+      return 'backup';
+    }
+    if (typeof data.name === 'string' && Array.isArray(data.tracks)) return 'playlist';
+    return 'invalid';
+  }
+
+  /** 合并去重核心：Set 在循环内同步 add，备份文件自身有重复项也只加一次 */
+  _applyMerge(cur, data) {
+    const counts = { playlistsAdded: 0, playlistsSkipped: 0, likedAdded: 0, likedSkipped: 0, recentAdded: 0 };
+    if (Array.isArray(data.playlists)) {
+      const ids = new Set(cur.playlists.map((p) => p.id));
+      for (const p of data.playlists) {
+        if (!p || typeof p !== 'object' || !Array.isArray(p.tracks)) continue;
+        const id = p.id || `pl_${Date.now()}_${ids.size}`;
+        if (ids.has(id)) { counts.playlistsSkipped++; continue; }
+        ids.add(id);
+        cur.playlists.push({ ...structuredClone(p), id });
+        counts.playlistsAdded++;
+      }
+    }
+    if (Array.isArray(data.liked)) {
+      const keys = new Set(cur.liked.map(Store.keyOf));
+      for (const t of data.liked) {
+        if (!t || typeof t !== 'object') continue;
+        const k = Store.keyOf(t);
+        if (keys.has(k)) { counts.likedSkipped++; continue; }
+        keys.add(k);
+        cur.liked.push(structuredClone(t));
+        counts.likedAdded++;
+      }
+    }
+    if (Array.isArray(data.recent)) {
+      const keys = new Set(cur.recent.map(Store.keyOf));
+      for (const t of data.recent) {
+        if (!t || typeof t !== 'object') continue;
+        const k = Store.keyOf(t);
+        if (keys.has(k)) continue;
+        keys.add(k);
+        cur.recent.push(structuredClone(t));
+        counts.recentAdded++;
+      }
+      cur.recent = cur.recent.slice(0, 100);
+    }
+    if (Array.isArray(data.recentSearches)) {
+      const seen = new Set(cur.recentSearches);
+      for (const s of data.recentSearches) {
+        if (typeof s !== 'string' || !s.trim() || seen.has(s)) continue;
+        seen.add(s);
+        cur.recentSearches.push(s);
+      }
+      cur.recentSearches = cur.recentSearches.slice(0, 12);
+    }
+    if (Array.isArray(data.queue) && !cur.queue.length) {
+      cur.queue = data.queue.filter((t) => t && typeof t === 'object').map((t) => structuredClone(t));
+      cur.queueIndex = Number.isInteger(data.queueIndex)
+        ? Math.max(cur.queue.length ? 0 : -1, Math.min(cur.queue.length - 1, data.queueIndex))
+        : (cur.queue.length ? 0 : -1);
+    }
+    if (data.settings && typeof data.settings === 'object' && !Array.isArray(data.settings)) {
+      cur.settings = deepMerge(cur.settings, data.settings);
+    }
+    if (data.accounts && typeof data.accounts === 'object' && !Array.isArray(data.accounts)) {
+      cur.accounts = { ...cur.accounts, ...structuredClone(data.accounts) };
+    }
+    if (data.stats && typeof data.stats === 'object') {
+      cur.stats = { ...cur.stats, plays: Math.max(cur.stats?.plays || 0, Number(data.stats.plays) || 0) };
+    }
+    return counts;
+  }
+
+  /** 预览导入会产生什么变化（不改 state） */
+  inspectImport(data) {
+    const kind = this.classifyImport(data);
+    if (kind === 'invalid') {
+      const err = new Error('无法识别的备份文件：里面没有歌单、喜欢、设置等有效备份内容');
+      err.code = 'INVALID_BACKUP';
+      throw err;
+    }
+    if (kind === 'playlist') {
+      const err = new Error('这是单个歌单文件，不是全量备份');
+      err.code = 'SINGLE_PLAYLIST';
+      err.playlist = data;
+      throw err;
+    }
+    const counts = this._applyMerge(structuredClone(this.state), data);
+    const clean = { ...data };
+    delete clean.exportedAt;
+    delete clean.app;
+    const fullNext = deepMerge(structuredClone(DEFAULT_STATE), clean);
+    return { kind, counts, mergeState: null, fullState: fullNext };
+  }
+
   importData(data, { merge = true } = {}) {
-    if (!data || typeof data !== 'object') throw new Error('数据格式无效');
+    const kind = this.classifyImport(data);
+    if (kind === 'invalid') {
+      const err = new Error('无法识别的备份文件格式');
+      err.code = 'INVALID_BACKUP';
+      throw err;
+    }
+    if (kind === 'playlist') {
+      const err = new Error('这是单个歌单文件，请到「歌单迁移」页导入，或选择「作为歌单导入」');
+      err.code = 'SINGLE_PLAYLIST';
+      throw err;
+    }
+
     if (!merge) {
-      this.state = deepMerge(structuredClone(DEFAULT_STATE), data);
+      // 完整恢复：以默认状态为底，整份替换，彻底丢掉当前多余的歌单/喜欢/记录
+      const clean = { ...data };
+      delete clean.exportedAt;
+      delete clean.app;
+      this.state = deepMerge(structuredClone(DEFAULT_STATE), structuredClone(clean));
+      // 完整恢复也保证自带重复项不会塞两份
+      const dedupedPl = [];
+      const plIds = new Set();
+      for (const p of this.state.playlists || []) {
+        if (!p || typeof p !== 'object') continue;
+        if (!Array.isArray(p.tracks)) p.tracks = [];
+        const id = p.id || `pl_${plIds.size}`;
+        if (plIds.has(id)) continue;
+        plIds.add(id);
+        p.id = id;
+        dedupedPl.push(p);
+      }
+      this.state.playlists = dedupedPl;
+      const dedupedLiked = [];
+      const lKeys = new Set();
+      for (const t of this.state.liked || []) {
+        if (!t || typeof t !== 'object') continue;
+        const k = Store.keyOf(t);
+        if (lKeys.has(k)) continue;
+        lKeys.add(k);
+        dedupedLiked.push(t);
+      }
+      this.state.liked = dedupedLiked;
     } else {
-      if (Array.isArray(data.playlists)) {
-        const ids = new Set(this.state.playlists.map((p) => p.id));
-        data.playlists.forEach((p) => { if (!ids.has(p.id)) this.state.playlists.push(p); });
-      }
-      if (Array.isArray(data.liked)) {
-        const keys = new Set(this.state.liked.map(Store.keyOf));
-        data.liked.forEach((t) => { if (!keys.has(Store.keyOf(t))) this.state.liked.push(t); });
-      }
-      if (data.settings) this.state.settings = deepMerge(this.state.settings, data.settings);
-      if (data.accounts) this.state.accounts = { ...this.state.accounts, ...data.accounts };
+      this._applyMerge(this.state, data);
     }
     this.flush();
     this.emit('imported', this.state);
+    this.emit('playlists', this.state.playlists);
+    this.emit('liked', this.state.liked);
     return this.state;
   }
 

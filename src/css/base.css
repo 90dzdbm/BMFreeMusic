@@ -1,5 +1,5 @@
 /* ==========================================================================
-   BM Free Music — Base / Reset
+   BM Free Music — Base / Reset（Apple HIG）
    ========================================================================== */
 
 *,
@@ -19,24 +19,24 @@ html {
   height: 100%;
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
-  touch-action: manipulation; /* 禁双击缩放，但不拦滚动 */
+  touch-action: manipulation;
 }
 
 body {
   height: 100%;
   font: var(--text-body);
-  color: var(--on-surface);
-  background: var(--surface);
+  letter-spacing: -0.01em;
+  color: var(--label);
+  background: var(--bg-grouped);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   overflow: hidden;
-  overscroll-behavior: none; /* 禁下拉刷新与边缘回弹 */
+  overscroll-behavior: none;
   -webkit-tap-highlight-color: transparent;
   transition: background-color var(--dur-base) var(--ease-standard),
               color var(--dur-base) var(--ease-standard);
 }
 
-/* 交互元素不允许长按选中（避免误触发放大镜/选择手柄） */
 button,
 .rail__item,
 .track,
@@ -51,7 +51,6 @@ button,
   -webkit-touch-callout: none;
 }
 
-/* 允许选中的区域 */
 input,
 textarea,
 .np-lyrics,
@@ -63,14 +62,14 @@ code {
 
 h1, h2, h3, h4, h5, h6 {
   margin: 0;
-  font-weight: 500;
-  letter-spacing: -0.012em;
+  font-weight: 600;
+  letter-spacing: var(--tracking-title);
 }
 
 p { margin: 0; }
 
 a {
-  color: var(--primary);
+  color: var(--accent-text);
   text-decoration: none;
 }
 a:hover { text-decoration: underline; }
@@ -95,12 +94,12 @@ img { display: block; max-width: 100%; }
 ul, ol { margin: 0; padding: 0; list-style: none; }
 
 :focus-visible {
-  outline: 3px solid var(--primary);
+  outline: 2.5px solid var(--accent);
   outline-offset: 2px;
-  border-radius: var(--shape-sm);
+  border-radius: var(--r-xs);
 }
 
-/* --- 滚动条（Google 风格细灰条） --- */
+/* 细滚动条（macOS 风格） */
 * {
   scrollbar-width: thin;
   scrollbar-color: var(--scrollbar) transparent;
@@ -111,11 +110,11 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
   background: var(--scrollbar);
   border: 3px solid transparent;
   background-clip: content-box;
-  border-radius: var(--shape-full);
+  border-radius: var(--r-full);
 }
-*::-webkit-scrollbar-thumb:hover { background-clip: content-box; }
+*::-webkit-scrollbar-thumb:hover { background-color: var(--gray); }
 
-/* --- 工具类 --- */
+/* 工具类 */
 .visually-hidden {
   position: absolute !important;
   width: 1px; height: 1px;
@@ -124,6 +123,18 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
   clip: rect(0 0 0 0);
   white-space: nowrap;
   border: 0;
+}
+.visually-hidden:focus {
+  position: fixed !important;
+  top: 8px; left: 8px;
+  width: auto; height: auto;
+  margin: 0; padding: 10px 16px;
+  clip: auto;
+  background: var(--bg-cell);
+  color: var(--accent-text);
+  border-radius: var(--r-md);
+  z-index: 9999;
+  box-shadow: var(--shadow-2);
 }
 
 .truncate {
@@ -134,158 +145,78 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 
 .clamp-2 {
   display: -webkit-box;
-  -webkit-line-clamp: 1;
+  -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
 
 .hidden { display: none !important; }
-
 [hidden] { display: none !important; }
 
-/* --- 图标基线 --- */
 .icon {
-  width: 24px;
-  height: 24px;
+  width: 20px;
+  height: 20px;
   flex: 0 0 auto;
   fill: currentColor;
   display: block;
 }
 .icon-sm { width: 20px; height: 20px; }
-.icon-xs { width: 16px; height: 16px; }
-.icon-lg { width: 32px; height: 32px; }
+.icon-xs { width: 14px; height: 14px; }
+.icon-lg { width: 28px; height: 28px; }
 
-/* --- 图片加载失败兜底 --- */
 img.is-broken {
-  background: var(--surface-3);
-  color: transparent;
-  font-size: 0;
-  object-fit: cover;
+  background: var(--fill-2);
 }
 
-/* --- 骨架屏 --- */
-.skeleton {
-  background: var(--skeleton);
-  background-size: 400% 100%;
-  animation: skeleton-sweep 1.4s ease-in-out infinite;
-  border-radius: var(--shape-sm);
-}
-@keyframes skeleton-sweep {
-  0%   { background-position: 100% 50%; }
-  100% { background-position: 0 50%; }
+.muted-note {
+  margin-top: var(--sp-4);
+  font: var(--text-subhead);
+  color: var(--label-2);
+  line-height: 1.6;
 }
 
-/* --- 通用过渡 --- */
+/* 动画与降级 */
+@keyframes bmfm-spin { to { transform: rotate(360deg); } }
+@keyframes bmfm-fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes bmfm-rise {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes bmfm-pop {
+  from { opacity: 0; transform: scale(0.96); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes bmfm-eq {
+  0%, 100% { transform: scaleY(0.3); }
+  50% { transform: scaleY(1); }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
-    animation-duration: 0.001ms !important;
+    animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.001ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 
-/* --- 入场动画 --- */
-/* 入场动画统一走「小幅位移 + 淡入」，位移越大越显得生硬 */
-@keyframes view-in {
-  from { opacity: 0; transform: translateY(5px) scale(.998); }
-  to   { opacity: 1; transform: none; }
-}
-@keyframes row-in {
-  from { opacity: 0; transform: translateY(4px); }
-  to   { opacity: 1; transform: none; }
-}
-@keyframes cover-pop {
-  from { opacity: .35; transform: scale(.9); }
-  to   { opacity: 1; transform: scale(1); }
-}
-
-.view { animation: view-in 260ms var(--ease-emphasized-decel) both; }
-
-/* --- 页面转场：按导航方向左右滑入 --- */
-.view.is-forward { animation: view-in-right 240ms var(--ease-emphasized-decel) both; }
-.view.is-back    { animation: view-in-left 240ms var(--ease-emphasized-decel) both; }
-@keyframes view-in-right {
-  from { opacity: 0; transform: translate3d(10px, 0, 0); }
-  to   { opacity: 1; transform: none; }
-}
-@keyframes view-in-left {
-  from { opacity: 0; transform: translate3d(-10px, 0, 0); }
-  to   { opacity: 1; transform: none; }
-}
-
-/* --- 图片渐显，避免闪烁 --- */
-.track__cover,
-.tile__art img,
-.pl-head__cover img,
-.np-art img {
-  animation: img-fade 420ms var(--ease-decel) both;
-}
-@keyframes img-fade {
-  from { opacity: 0; transform: scale(1.02); }
-  to   { opacity: 1; transform: none; }
-}
-
-/* --- 按压反馈 --- */
-.btn:active,
-.icon-btn:active,
-.chip:active,
-.rail__item:active,
-.transport__btn:active,
-.track:active {
-  transform: scale(0.97);
-  transition-duration: 80ms;
-}
-
-/* --- 平滑滚动 --- */
-.tracklist,
-.tile-grid,
-.shelf {
-}
-
-.track {
-  animation: row-in 220ms var(--ease-emphasized-decel) backwards;
-  animation-delay: calc(min(var(--i, 0), 14) * 12ms);
-}
-
-.tile {
-  animation: row-in 240ms var(--ease-emphasized-decel) backwards;
-  animation-delay: calc(min(var(--i, 0), 14) * 16ms);
-}
-
-.playbar__cover img.is-changing {
-  animation: cover-pop 340ms var(--ease-emphasized);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .view, .track, .tile, .playbar__cover img.is-changing { animation: none !important; }
-}
-
-/* 主题切换期间临时关闭过渡，避免整页元素同时跑动画 */
-html.no-transition,
 html.no-transition *,
 html.no-transition *::before,
 html.no-transition *::after {
   transition: none !important;
-  animation-duration: 0s !important;
 }
 
-/* ==========================================================================
-   低端设备减负（JS 按核心数/内存打上 .low-end）
-   ========================================================================== */
-html.low-end .track,
-html.low-end .tile,
-html.low-end .view,
-html.low-end .view.is-forward,
-html.low-end .view.is-back {
-  animation: none !important;
+html.low-end *,
+html.low-end *::before,
+html.low-end *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 
-html.low-end .nowplaying__bg { display: none; }
-
-html.low-end .brand__mark,
-html.low-end .tile:hover,
-html.low-end .card {
-  box-shadow: none;
+html.low-end .sidebar,
+html.low-end .topbar,
+html.low-end .tabbar,
+html.low-end .playbar,
+html.low-end .menu {
+  background: var(--bg-cell);
 }
-
-html.low-end .skeleton::after { animation-duration: 2.4s; }

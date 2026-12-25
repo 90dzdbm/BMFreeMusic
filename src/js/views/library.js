@@ -21,7 +21,7 @@ export async function render(root, params = {}) {
       <div class="view-head">
         <div class="view-head__text">
           <h1>我的音乐</h1>
-          <p>喜欢 ${s.liked.length} 首 · ${s.playlists.length} 个歌单 · 累计播放 ${s.stats.plays || 0} 次</p>
+          <p class="keep-desc">喜欢 ${s.liked.length} · 歌单 ${s.playlists.length} · 播放 ${s.stats.plays || 0}</p>
         </div>
         <div class="view-head__actions">
           <button class="btn btn--tonal" id="newPlaylist">${icon('add')} 新建歌单</button>
@@ -92,12 +92,25 @@ export async function render(root, params = {}) {
   }
 
   if (tab === 'downloads') {
-    const list = (store.settings.downloads || []).slice().reverse();
+    // 只统计确认下载成功且本地文件仍在的记录；失败/已取消的不计入
+    const exists = (d) => {
+      try {
+        if (!d?.file) return false;
+        const b = window.BMFMAndroid;
+        if (b && typeof b.downloadExists === 'function') return !!b.downloadExists(d.file);
+      } catch { /* 网页版无法查文件，直接按索引显示 */ }
+      return true;
+    };
+    const list = (store.settings.downloads || []).filter(exists).slice().reverse();
+    const pendingCount = (store.settings.downloadTasks || []).length;
+    const banner = pendingCount
+      ? `<div style="margin-bottom:12px;font-size:13px;color:var(--on-surface-muted)">另有 ${pendingCount} 首正在下载中，完成并通过校验后会自动加入这里</div>`
+      : '';
     if (!list.length) {
-      body.innerHTML = emptyState({
+      body.innerHTML = banner + emptyState({
         iconName: 'download',
-        title: '还没有下载的歌曲',
-        desc: '在曲目菜单里点「下载」，之后听它就优先走本地文件',
+        title: pendingCount ? '正在下载中…' : '还没有下载的歌曲',
+        desc: '在曲目菜单里点「下载」，下载成功后才会出现在这里',
       });
     } else {
       const tracks = list.map((d) => ({
@@ -111,7 +124,7 @@ export async function render(root, params = {}) {
         cover: d.cover || '',
         extra: { downloaded: true, file: d.file },
       }));
-      body.innerHTML = `
+      body.innerHTML = banner + `
         <div class="health-banner" style="background:var(--primary-container);color:var(--on-primary-container)">
           共 ${list.length} 首已下载 · 播放时优先使用本地文件，不联网
         </div>
@@ -138,6 +151,13 @@ export async function render(root, params = {}) {
     toastSuccess(`已创建歌单「${pl.name}」`);
     location.hash = `#/local/${pl.id}`;
   });
+
+  if (tab === 'downloads') {
+    const off = store.on('downloads-changed', () => {
+      if (!root.isConnected) { off(); return; }
+      render(root, params);
+    });
+  }
 
   body.addEventListener('click', async (e) => {
     const playBtn = e.target.closest('[data-act="pl-play"]');

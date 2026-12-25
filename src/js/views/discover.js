@@ -30,9 +30,7 @@ export async function render(root) {
   root.innerHTML = `
     <div class="view">
       <section class="hero">
-        <span class="hero__eyebrow">${icon('verified', 'icon-xs')} ${enabledCount} 个音源已接入</span>
-        <h1>${greeting}，想听点什么？</h1>
-        <p>九个音源，一次搜完</p>
+        <h1>${greeting}</h1>
         <div class="hero__actions">
           <button class="btn btn--filled" id="heroPlayRandom">
             ${icon('play')} 随便听听
@@ -47,11 +45,10 @@ export async function render(root) {
         <img class="hero__deco" src="./assets/icon-512.png" alt="">
       </section>
 
-      <section class="sponsor-entry">
+      <section class="sponsor-entry" style="display:none">
         <div class="sponsor-entry__icon">${icon('heart_filled', 'icon-sm')}</div>
         <div class="sponsor-entry__text">
           <div class="sponsor-entry__title">用得顺手，就打赏一下</div>
-          <div class="sponsor-entry__desc">没有广告、没有会员，所有功能都是免费的</div>
         </div>
         <a class="btn btn--tonal" href="#/sponsor" data-link>${icon('heart', 'icon-sm')} 赞助支持</a>
       </section>
@@ -67,7 +64,6 @@ export async function render(root) {
       <section class="section" id="secCharts">
         <div class="section__head">
           <h2 class="section__title">${icon('explore', 'icon-sm')} 排行榜</h2>
-          <span class="section__hint">数据来自网易云音乐公开榜单</span>
         </div>
         <div class="tile-grid" id="chartGrid">${skeletonTiles(4)}</div>
       </section>
@@ -75,12 +71,25 @@ export async function render(root) {
       <section class="section" id="secPicks">
         <div class="section__head">
           <h2 class="section__title">${icon('music', 'icon-sm')} 为你挑选</h2>
-          <span class="section__hint">基于你的收听记录</span>
         </div>
         <div class="tile-grid" id="pickGrid">${skeletonTiles(6)}</div>
       </section>
 
     </div>`;
+
+  // ---------- 赞助入口：只在启动后前 5 秒显示，其余时间一律隐藏（同步执行，不等榜单网络请求） ----------
+  const sponsorEl = root.querySelector('.sponsor-entry');
+  let sponsorTimer = null;
+  if (sponsorEl) {
+    const bootAt = Number(window.__bmfmBootAt) || 0;
+    const remain = bootAt ? 5000 - (Date.now() - bootAt) : 0;
+    if (remain > 0) {
+      sponsorEl.style.display = '';
+      sponsorTimer = setTimeout(() => {
+        sponsorEl.style.display = 'none';
+      }, remain);
+    }
+  }
 
   // ---------- 继续播放 ----------
   const recent = (s.recent || []).slice(0, 5);
@@ -151,7 +160,7 @@ export async function render(root) {
         </div>
         <div class="tile__body">
           <div class="tile__title">${esc(name)}</div>
-          <div class="tile__sub">${esc(desc)} · ${pl.trackCount || pl.tracks.length} 首</div>
+          <div class="tile__sub">${pl.trackCount || pl.tracks?.length || ''} 首</div>
         </div>
       </a>`);
   });
@@ -199,20 +208,6 @@ export async function render(root) {
     } catch {
       pickGrid.innerHTML = emptyState({ iconName: 'wifi_off', title: '推荐加载失败' });
     }
-  }
-
-  // ---------- 赞助入口：10 秒后自动收起 ----------
-  const sponsorEl = root.querySelector('.sponsor-entry');
-  let sponsorTimer = null;
-  if (sponsorEl) {
-    sponsorTimer = setTimeout(() => {
-      sponsorEl.classList.add('is-hidden');
-    }, 10000);
-    // 用户主动点过就不再自动隐藏
-    sponsorEl.addEventListener('click', () => {
-      clearTimeout(sponsorTimer);
-      sponsorTimer = null;
-    }, { once: true });
   }
 
   return () => {

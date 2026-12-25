@@ -3,12 +3,12 @@
  * scripts/check-sources.mjs — 音源自检
  *
  * 用法：node scripts/check-sources.mjs [关键词]
- * 需要本地服务已在运行（node server/index.js）
- *
- * 依次验证：搜索 → 歌单 → 播放地址，输出每个源的状态。
+ * 需要 APK 内置本地代理服务已在运行（默认 http://127.0.0.1:18321），
+ * 或用 BASE=http://127.0.0.1:<port> 指定。
+ * 有任何音源检查失败时进程退出码为 1，便于自动化测试判断。
  */
 
-const BASE = process.env.BASE || 'http://127.0.0.1:5173';
+const BASE = process.env.BASE || 'http://127.0.0.1:18321';
 const KEYWORD = process.argv[2] || '周杰伦';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36';
 
@@ -31,7 +31,9 @@ async function raw(url, { referer = '', cookie = '', method = 'GET', body = null
 function ok(label, extra = '') {
   console.log(`  ${C.green}✔${C.reset} ${label}${extra ? C.dim + ' ' + extra + C.reset : ''}`);
 }
+const failures = [];
 function fail(label, extra = '') {
+  failures.push(`${label}${extra ? ' ' + extra : ''}`);
   console.log(`  ${C.red}✘${C.reset} ${label}${extra ? C.dim + ' ' + extra + C.reset : ''}`);
 }
 function info(label) {
@@ -198,14 +200,25 @@ async function checkBilibili() {
     const h = await fetch(`${BASE}/api/health`).then((r) => r.json());
     console.log(`${C.dim}服务：${h.app} v${h.version} / Node ${h.node}${C.reset}`);
   } catch {
-    console.error(`\n${C.red}本地服务未运行。请先执行：node server/index.js${C.reset}\n`);
+    console.error(`\n${C.red}本地代理服务未运行。请先启动 APP（内置代理 ${BASE}），或用 BASE 指定地址。${C.reset}\n`);
     process.exit(1);
   }
 
-  const checks = [checkNetease, checkQQ, checkKugou, checkKuwo, checkMigu, checkBilibili];
+  const checks = [
+    ['网易云', checkNetease], ['QQ 音乐', checkQQ], ['酷狗', checkKugou],
+    ['酷我', checkKuwo], ['咪咕', checkMigu], ['B 站', checkBilibili],
+  ];
   let failed = 0;
-  for (const fn of checks) {
-    try { await fn(); } catch (e) { failed++; console.log(`  ${C.red}✘ 异常：${e.message}${C.reset}`); }
+  for (const [name, fn] of checks) {
+    try { await fn(); } catch (e) {
+      failed++;
+      failures.push(`${name} 异常：${e.message}`);
+      console.log(`  ${C.red}✘ ${name} 检查异常：${e.message}${C.reset}`);
+    }
   }
-  console.log(`\n${C.dim}完成。若某源失败，多为上游接口变更或存在网络限制。${C.reset}\n`);
+  if (failures.length || failed) {
+    console.log(`\n${C.red}自检未通过：共 ${failures.length} 项失败${C.reset} ${C.dim}（${failures.join('；').slice(0, 200)}）${C.reset}\n`);
+    process.exit(1);
+  }
+  console.log(`\n${C.green}自检全部通过。${C.reset}\n`);
 })();

@@ -2,8 +2,8 @@
  * api/update.js — 启动检查更新
  *
  * 流程：
- *   1. 依次请求公共 GitHub 加速代理去取 latest.json（境内直连 raw 基本不通）
- *   2. 全挂了再试直连
+ *   1. 先从 Gitee 仓库读取 latest.json（走本地 /api/raw 代理绕过 CORS，境内直连快）
+ *   2. Gitee 不可用再依次尝试 GitHub 公共加速代理、镜像与直连
  *   3. 比对 versionCode，有新版就弹窗
  *   4. 用户确认后下载 APK 并拉起安装器
  *   5. 下载结束即释放连接，不再占用代理
@@ -14,44 +14,37 @@ import { toast, toastError } from '../ui/toast.js';
 import { openDialog, closeDialog } from '../ui/components.js';
 import { icon } from '../ui/icons.js';
 import { taskbar } from '../ui/taskbar.js';
+import { proxyFetch } from './gateway.js';
 
 const REPO = '90dzdbm/BMFreeMusic';
 const BRANCH = 'main';
 const RAW_URL = `https://raw.githubusercontent.com/${REPO}/${BRANCH}/latest.json`;
 const FALLBACK_URL = `https://github.com/${REPO}/raw/${BRANCH}/latest.json`;
+const GITEE_REPO = 'zixiaolu66/BMFreeMusic';
+const GITEE_REPO_URL = `https://gitee.com/${GITEE_REPO}`;
+const GITEE_RAW_URLS = [
+  `https://gitee.com/${GITEE_REPO}/raw/main/latest.json`,
+  `https://gitee.com/${GITEE_REPO}/raw/master/latest.json`,
+];
 
 /**
  * 公共 GitHub 加速代理（前缀型：代理根地址 + raw 路径）。
- * 2026-11-20 本机实测 raw.githubusercontent.com/.../README.md：
- *   githubproxy.cc / gh-proxy.com / ghproxy.net  → 200 内容正确
- *   ghfast.top / gh.llkk.cc / hub.gitmirror.com / gh.akams.cn → 连不上
- * 排序按实测稳定性来，探不通会自动跳到下一个。
+ * 2026-12-26 本机实测 latest.json：
+ *   ghproxy.net       → 200 JSON（1.1s，原生带 ACAO:*）
+ *   githubproxy.cc    → 200 JSON（0.7s，无 ACAO，需走 /api/raw 代理取）
+ *   gh-proxy.com      → 根路径 200 但取文件较慢，放最后兜底
+ * 已剔除失效域名：ghfast.top / hub.gitmirror.com / gh.akams.cn / ghproxy.cc（DNS 不存在）、
+ * gh.llkk.cc（拒绝连接）、ghproxy.cn（返回 HTML 网页而非文件）、
+ * 以及 bgithub.xyz / gitclone.com / raw.gitmirror.com 镜像（不可达）。
  */
 const PROXIES = [
-  'https://gh-proxy.com/',
-  'https://githubproxy.cc/',
   'https://ghproxy.net/',
-  'https://ghfast.top/',
-  'https://gh.llkk.cc/',
-  'https://hub.gitmirror.com/',
-  'https://gh.akams.cn/',
-  'https://ghproxy.cn/',
-  'https://ghproxy.cc/',
+  'https://githubproxy.cc/',
+  'https://gh-proxy.com/',
 ];
 
-/**
- * 直连型镜像：不能拼前缀，得用自己的路径模板。
- * 实测 bgithub.xyz / gitclone.com 本身在本机连不通，
- * 但保留在列表里 —— 不同网络环境可用性不一样，探不通就自动跳过。
- */
-const MIRRORS = [
-  (raw) => `https://bgithub.xyz/${REPO}/raw/${BRANCH}/${raw}`,
-  (raw) => `https://gitclone.com/github.com/${REPO}/raw/${BRANCH}/${raw}`,
-  (raw) => `https://raw.gitmirror.com/${REPO}/${BRANCH}/${raw}`,
-];
-
-const CURRENT_CODE = 161;
-const CURRENT_NAME = '1.2.2';
+const CURRENT_CODE = 170;
+const CURRENT_NAME = '1.4.0';
 
 /* ------------------------------------------------------------------ */
 
@@ -73,57 +66,68 @@ async function fetchJSON(url, timeout = 8000) {
 }
 
 /**
- * 先探一下代理本身通不通（HEAD 一下代理根路径），通不过就不浪费时间去取文件。
- * 境内直连 GitHub 基本靠不住，所以顺序是：代理 -> 直连 raw -> github raw。
+ * 取远程 JSON：优先走同源 /api/raw 服务端转发（绕过浏览器 CORS 限制，
+ * 很多加速代理只在根路径有 CORS、对文件响应不带 Access-Control-Allow-Origin）；
+ * 若应用部署在没有 /api/raw 的纯静态服务器上，再退回浏览器直连 fetch。
  */
-async function pingProxy(base, timeout = 4000) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeout);
+async function fetchJsonAny(url, timeout = 6000) {
   try {
-    const res = await fetch(base, {
-      method: 'HEAD',
-      signal: ctrl.signal,
-      cache: 'no-store',
-      mode: 'cors',
-    });
-    // 405/403 也说明域名可达，代理只是不接受这个方法
-    return res.status < 500 || res.status === 405;
-  } catch {
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
+    const r = await proxyFetch(url, { timeout });
+    if (r && r.status >= 200 && r.status < 300) {
+      try {
+        const data = JSON.parse(r.text);
+        if (data && data.version) return data;
+      } catch { /* 上游可能返回 HTML 广告页，继续尝试 */ }
+    }
+  } catch { /* /api/raw 不可用时走直连 */ }
+  return fetchJSON(url, timeout);
 }
 
-/** 逐个尝试代理，返回 { data, base, via } */
+/**
+ * 从 Gitee 取 latest.json。
+ * Gitee raw 响应没有 Access-Control-Allow-Origin，浏览器直接 fetch 会被 CORS 拦掉，
+ * 因此优先走同源 /api/raw 代理（桌面 server/index.js 与安卓 LocalServer 都支持）。
+ */
+async function fetchGiteeLatest(onStep) {
+  if (onStep) onStep('正在从 Gitee 检查更新…');
+  for (const url of GITEE_RAW_URLS) {
+    try {
+      const r = await proxyFetch(url, { timeout: 8000 });
+      if (r && r.status >= 200 && r.status < 300) {
+        try {
+          const data = JSON.parse(r.text);
+          if (data && data.version) return { data, base: '', via: 'gitee' };
+        } catch { /* 非 JSON 时继续尝试直连 */ }
+      }
+    } catch { /* 继续尝试直连 */ }
+    try {
+      const data = await fetchJSON(url, 5000);
+      if (data && data.version) return { data, base: '', via: 'gitee' };
+    } catch { /* 换下一个分支 */ }
+  }
+  return null;
+}
+
+/** 先 Gitee，再逐个尝试 GitHub 代理/镜像，返回 { data, base, via } */
 async function fetchLatest(onStep) {
+  const g = await fetchGiteeLatest(onStep);
+  if (g) return g;
+
   for (const p of PROXIES) {
     try {
       if (onStep) onStep(`正在连接加速代理 ${p.replace('https://', '').replace(/\/$/, '')}`);
-      // 先探连通性，不通就立刻换下一个
-      if (!(await pingProxy(p))) continue;
-      const data = await fetchJSON(p + RAW_URL, 6000);
+      const data = await fetchJsonAny(p + RAW_URL, 6500);
       if (data && data.version) return { data, base: p, via: 'proxy' };
     } catch { /* 换下一个代理 */ }
   }
-  // 前缀代理全挂了，再试直连型镜像
-  for (const mk of MIRRORS) {
-    try {
-      const url = mk('latest.json');
-      const host = url.replace(/^https?:\/\//, '').split('/')[0];
-      if (onStep) onStep(`正在尝试镜像 ${host}`);
-      const data = await fetchJSON(url, 7000);
-      if (data && data.version) return { data, base: '', via: 'mirror' };
-    } catch { /* 换下一个镜像 */ }
-  }
   try {
-    if (onStep) onStep('代理不可用，尝试直连 GitHub');
-    const data = await fetchJSON(RAW_URL, 8000);
+    if (onStep) onStep('尝试直连 GitHub raw');
+    const data = await fetchJsonAny(RAW_URL, 7000);
     if (data && data.version) return { data, base: '', via: 'direct' };
   } catch { /* 继续 */ }
   try {
     if (onStep) onStep('尝试备用地址');
-    const data = await fetchJSON(FALLBACK_URL, 8000);
+    const data = await fetchJsonAny(FALLBACK_URL, 7000);
     if (data && data.version) return { data, base: '', via: 'gh' };
   } catch { /* 全挂 */ }
   return null;
@@ -147,19 +151,16 @@ function cmpVersion(a, b) {
 function showGithubUnreachable() {
   const repoUrl = `https://github.com/${REPO}/releases`;
   openDialog({
-    title: '无法连接 GitHub',
+    title: '暂时无法检查更新',
     width: 460,
     bodyHTML: `
       <div class="update-dialog">
         <div class="update-dialog__notes">
-          <p>检查更新需要访问 GitHub，当前网络无法连通（境内直连 GitHub 经常被限速或阻断）。</p>
-          <p>解决办法：</p>
-          <p>1. 开启加速器 / 换用可访问 GitHub 的网络；</p>
-          <p>2. 也可以直接手动下载安装：</p>
+          <p>Gitee 与 GitHub 更新源当前都没能连通，请稍后重试或手动下载安装：</p>
         </div>
         <div class="update-dialog__row">
+          <a class="btn btn--outline btn--sm" href="${GITEE_REPO_URL}" target="_blank" rel="noreferrer">打开 Gitee 仓库</a>
           <a class="btn btn--outline btn--sm" href="${repoUrl}" target="_blank" rel="noreferrer">打开 Releases 页面</a>
-          <a class="btn btn--text btn--sm" href="https://github.com/${REPO}" target="_blank" rel="noreferrer">打开项目主页</a>
         </div>
       </div>`,
     actions: [{ label: '知道了' }],
@@ -195,11 +196,11 @@ export async function checkUpdate({ silent = true, onStep } = {}) {
     return null;
   }
 
-  showUpdateDialog(data, base);
+  showUpdateDialog(data, base, hit.via);
   return data;
 }
 
-function showUpdateDialog(data, base) {
+function showUpdateDialog(data, base, via) {
   const notes = String(data.notes || '').trim();
   const sizeMB = data.size ? (data.size / 1048576).toFixed(1) + ' MB' : '';
 
@@ -223,7 +224,7 @@ function showUpdateDialog(data, base) {
         variant: 'filled',
         onClick: () => {
           closeDialog();
-          startDownload(data, base);
+          startDownload(data, base, via);
         },
       },
     ],
@@ -232,14 +233,14 @@ function showUpdateDialog(data, base) {
 
 /* ------------------------------------------------------------------ */
 
-function startDownload(data, base) {
-  let url = String(data.apk || '').trim();
+function startDownload(data, base, via) {
+  let url = String((via === 'gitee' && data.giteeApk ? data.giteeApk : data.apk) || '').trim();
   if (!url) {
     toastError('更新地址缺失');
     return;
   }
   // 走同一个代理，避免直连 GitHub Releases 超时
-  if (base && !/^https?:\/\/gh/.test(url)) url = base + url;
+  if (base && via !== 'gitee' && !/^https?:\/\/gh/.test(url)) url = base + url;
 
   const filename = `BMFreeMusic-${data.version}.apk`;
 

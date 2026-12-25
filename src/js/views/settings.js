@@ -20,7 +20,7 @@ import { esc, download } from '../core/util.js';
 import { icon } from '../ui/icons.js';
 import { toast, toastSuccess, toastError } from '../ui/toast.js';
 import { deskLyrics } from '../ui/desklyrics.js';
-import { pickSplashMedia } from '../ui/splash.js';
+import { importPlaylistJsonData } from './transfer.js';
 
 const PAGES = [
   { key: 'appearance', label: '外观', desc: '主题、配色、开屏页、播放器样式', icon: 'palette' },
@@ -173,58 +173,6 @@ async function renderAppearance(root) {
         </div>
       </div>
 
-      <!-- 开屏页 -->
-      <div class="settings-group">
-        <div class="settings-group__head">开屏页</div>
-        <div class="setting-row">
-          <div class="setting-row__text">
-            <div class="setting-row__title">显示开屏页</div>
-            <div class="setting-row__desc">启动时先显示一张图片或一段视频</div>
-          </div>
-          <div class="setting-row__control">
-            <label class="switch">
-              <input type="checkbox" id="swSplash" ${s.splashEnabled ? 'checked' : ''}>
-              <span class="switch__track"><span class="switch__thumb"></span></span>
-            </label>
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-row__text">
-            <div class="setting-row__title">开屏素材</div>
-            <div class="setting-row__desc" id="splashDesc">${s.splashMedia ? '已设置' : '还没有选择'}</div>
-          </div>
-          <div class="setting-row__control">
-            <button class="btn btn--outline btn--sm" id="btnPickSplash">${icon('image', 'icon-sm')} 选择</button>
-            ${s.splashMedia ? `<button class="btn btn--text btn--sm" id="btnClearSplash">清除</button>` : ''}
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-row__text">
-            <div class="setting-row__title">显示时长</div>
-            <div class="setting-row__desc">当前 ${(Number(s.splashDuration) || 2.5).toFixed(1)} 秒</div>
-          </div>
-          <div class="setting-row__control" style="min-width:180px">
-            <input class="slider" type="range" id="splashDur" min="1" max="10" step="0.5"
-                   value="${Number(s.splashDuration) || 2.5}">
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-row__text">
-            <div class="setting-row__title">视频静音</div>
-            <div class="setting-row__desc">开屏视频默认静音，避免突然出声</div>
-          </div>
-          <div class="setting-row__control">
-            <label class="switch">
-              <input type="checkbox" id="swSplashMute" ${s.splashMuted !== false ? 'checked' : ''}>
-              <span class="switch__track"><span class="switch__thumb"></span></span>
-            </label>
-          </div>
-        </div>
-      </div>
-
       <!-- 播放器 -->
       <div class="settings-group">
         <div class="settings-group__head">播放器</div>
@@ -245,7 +193,7 @@ async function renderAppearance(root) {
         <div class="setting-row">
           <div class="setting-row__text">
             <div class="setting-row__title">歌词字号</div>
-            <div class="setting-row__desc">当前 ${Number(s.npFontSize) || 16} px</div>
+            <div class="setting-row__desc keep-desc">${Number(s.npFontSize) || 16} px</div>
           </div>
           <div class="setting-row__control" style="min-width:180px">
             <input class="slider" type="range" id="npFontSize" min="12" max="28" step="1"
@@ -280,7 +228,7 @@ async function renderAppearance(root) {
         <div class="setting-row">
           <div class="setting-row__text">
             <div class="setting-row__title">歌词透明度</div>
-            <div class="setting-row__desc" id="deskAlphaDesc">当前 ${Math.round((Number(s.deskLyricsAlpha ?? 0.9)) * 100)}%</div>
+            <div class="setting-row__desc keep-desc" id="deskAlphaDesc">${Math.round((Number(s.deskLyricsAlpha ?? 0.9)) * 100)}%</div>
           </div>
           <div class="setting-row__control" style="min-width:180px">
             <input class="slider" type="range" id="deskAlpha" min="10" max="100" step="5"
@@ -291,7 +239,7 @@ async function renderAppearance(root) {
         <div class="setting-row">
           <div class="setting-row__text">
             <div class="setting-row__title">歌词可拖动</div>
-            <div class="setting-row__desc" id="deskDragDesc">${s.deskLyricsDraggable ? '可拖动（此时会挡住下层应用的点击）' : '关闭（不接收触摸，绝不挡点击）'}</div>
+            <div class="setting-row__desc keep-desc" id="deskDragDesc">${s.deskLyricsDraggable ? '可拖动' : '已锁定'}</div>
           </div>
           <div class="setting-row__control">
             <label class="switch">
@@ -330,54 +278,6 @@ async function renderAppearance(root) {
     toastSuccess(e.target.checked ? '已开启动效' : '已关闭动效');
   });
 
-  /* ---- 开屏 ---- */
-  root.querySelector('#swSplash')?.addEventListener('change', (e) => {
-    store.setSettings({ splashEnabled: e.target.checked });
-    toastSuccess(e.target.checked ? '开屏页已开启' : '开屏页已关闭');
-  });
-
-  root.querySelector('#btnPickSplash')?.addEventListener('click', async () => {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = 'image/*,video/*';
-    input.onchange = async () => {
-      const f = input.files?.[0];
-      if (!f) return;
-      const picked = await pickSplashMedia(f);
-      if (!picked) return toastError('素材读取失败');
-      store.setSettings({ splashMedia: picked.name, splashType: picked.type });
-      store.flush();
-      const desc = root.querySelector('#splashDesc');
-      if (desc) desc.textContent = `已设置（${picked.type === 'video' ? '视频' : '图片'}）`;
-      toastSuccess('开屏素材已更新');
-      root.querySelector('#btnClearSplash')?.remove();
-    };
-    input.click();
-  });
-
-  root.querySelector('#btnClearSplash')?.addEventListener('click', () => {
-    store.setSettings({ splashMedia: '', splashType: 'image' });
-    store.flush();
-    const desc = root.querySelector('#splashDesc');
-    if (desc) desc.textContent = '还没有选择';
-    toastSuccess('已清除');
-    renderAppearance(root);
-  });
-
-  const dur = root.querySelector('#splashDur');
-  dur?.style.setProperty('--val', `${((Number(s.splashDuration) || 2.5) - 1) / 9 * 100}%`);
-  dur?.addEventListener('input', (e) => {
-    const v = Number(e.target.value);
-    e.target.style.setProperty('--val', `${(v - 1) / 9 * 100}%`);
-    store.setSettings({ splashDuration: v });
-    e.target.closest('.setting-row')?.querySelector('.setting-row__desc')
-      ?.replaceChildren(`当前 ${v.toFixed(1)} 秒`);
-  });
-
-  root.querySelector('#swSplashMute')?.addEventListener('change', (e) => {
-    store.setSettings({ splashMuted: e.target.checked });
-  });
-
   /* ---- 播放器样式 ---- */
   root.querySelector('#npStyleSeg')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-np-style]');
@@ -395,7 +295,7 @@ async function renderAppearance(root) {
     e.target.style.setProperty('--val', `${(v - 12) / 16 * 100}%`);
     store.setSettings({ npFontSize: v });
     e.target.closest('.setting-row')?.querySelector('.setting-row__desc')
-      ?.replaceChildren(`当前 ${v} px`);
+      ?.replaceChildren(`${v} px`);
   });
 
   /* ---- 桌面歌词：颜色 / 透明度 / 可拖动 ---- */
@@ -413,7 +313,7 @@ async function renderAppearance(root) {
       const v = Number(e.target.value);
       e.target.style.setProperty('--val', `${(v - 10) / 90 * 100}%`);
       store.setSettings({ deskLyricsAlpha: v / 100 });
-      root.querySelector('#deskAlphaDesc')?.replaceChildren(`当前 ${v}%`);
+    root.querySelector('#deskAlphaDesc')?.replaceChildren(`${v}%`);
       deskLyrics.applyStyle?.();
     });
   }
@@ -626,7 +526,7 @@ async function renderPlayback(root) {
         <div class="setting-row">
           <div class="setting-row__text">
             <div class="setting-row__title">音量</div>
-            <div class="setting-row__desc">当前 ${Math.round((s.volume ?? 0.8) * 100)}%</div>
+            <div class="setting-row__desc keep-desc">${Math.round((s.volume ?? 0.8) * 100)}%</div>
           </div>
           <div class="setting-row__control" style="min-width:180px">
             <input class="slider" type="range" id="volSlider" min="0" max="100"
@@ -658,7 +558,7 @@ async function renderPlayback(root) {
     if (slider) { slider.value = e.target.value; slider.style.setProperty('--val', `${e.target.value}%`); }
     e.target.style.setProperty('--val', `${e.target.value}%`);
     e.target.closest('.setting-row')?.querySelector('.setting-row__desc')
-      ?.replaceChildren(`当前 ${e.target.value}%`);
+      ?.replaceChildren(`${e.target.value}%`);
   });
 }
 
@@ -684,11 +584,20 @@ async function renderData(root) {
         </div>
         <div class="setting-row">
           <div class="setting-row__text">
-            <div class="setting-row__title">导入数据</div>
-            <div class="setting-row__desc">从备份文件恢复，重复曲目会自动跳过</div>
+            <div class="setting-row__title">合并导入（推荐）</div>
+            <div class="setting-row__desc">保留当前数据，合并备份里的歌单/喜欢/最近播放/设置，自动去重</div>
           </div>
           <div class="setting-row__control">
-            <button class="btn btn--outline btn--sm" id="btnImport">${icon('upload')} 导入</button>
+            <button class="btn btn--outline btn--sm" id="btnImport">${icon('upload')} 合并导入</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">完整恢复备份</div>
+            <div class="setting-row__desc">用备份文件整体覆盖当前数据（执行前会列出具体变化）</div>
+          </div>
+          <div class="setting-row__control">
+            <button class="btn btn--outline btn--sm" id="btnImportFull">${icon('upload')} 完整恢复</button>
           </div>
         </div>
       </div>
@@ -729,29 +638,36 @@ async function renderData(root) {
   bindBack(root);
 
   root.querySelector('#btnExport')?.addEventListener('click', () => {
-    download(`BMFreeMusic-backup-${new Date().toISOString().slice(0, 10)}.json`,
-      JSON.stringify(store.exportData(), null, 2));
-    toastSuccess('备份已下载');
+    try {
+      const res = download(`BMFreeMusic-backup-${new Date().toISOString().slice(0, 10)}.json`,
+        JSON.stringify(store.exportData(), null, 2));
+      toastSuccess(res?.path ? `备份已保存到 ${res.path}` : '备份已下载');
+    } catch (e) {
+      toastError(`导出失败：${e.message}`, { duration: 4500 });
+    }
   });
 
-  root.querySelector('#btnImport')?.addEventListener('click', () => {
+  const pickBackupFile = (mode) => {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = '.json';
+    input.accept = '.json,application/json';
     input.onchange = async () => {
       const f = input.files?.[0];
       if (!f) return;
+      let data;
       try {
-        const data = JSON.parse(await f.text());
-        store.importData(data, { merge: true });
-        toastSuccess('数据已导入');
-        renderData(root);
-      } catch (e) {
-        toastError(`导入失败：${e.message}`);
+        data = JSON.parse(await f.text());
+      } catch {
+        toastError('导入失败：这不是有效的 JSON 文件');
+        return;
       }
+      handleBackupData(data, f.name.replace(/\.json$/i, ''), mode, root);
     };
     input.click();
-  });
+  };
+
+  root.querySelector('#btnImport')?.addEventListener('click', () => pickBackupFile('merge'));
+  root.querySelector('#btnImportFull')?.addEventListener('click', () => pickBackupFile('full'));
 
   root.querySelector('#btnClearRecent')?.addEventListener('click', async () => {
     const ok = await confirmDialog({ title: '清空最近播放？', desc: '只清除播放记录', okLabel: '清空', danger: true });
@@ -771,6 +687,99 @@ async function renderData(root) {
   });
 }
 
+/** 处理选中的备份文件：区分单歌单 / 无效格式 / 真备份，并在写入前列出变化 */
+function handleBackupData(data, baseName, mode, root) {
+  let info;
+  try {
+    info = store.inspectImport(data);
+  } catch (e) {
+    if (e.code === 'SINGLE_PLAYLIST') {
+      openDialog({
+        title: '这是一个单歌单文件',
+        desc: '这份 JSON 是导出的单个歌单（name + tracks），不是全量备份，不能用备份恢复的方式导入。',
+        bodyHTML: `<p style="font-size:14px;line-height:1.7">歌单「${esc(data.name)}」共 ${Array.isArray(data.tracks) ? data.tracks.length : 0} 首。你可以直接把它作为本地歌单导入（会自动去重），或前往歌单迁移页导入。</p>`,
+        actions: [
+          { label: '取消' },
+          { label: '去歌单迁移页', onClick: () => { location.hash = '#/transfer'; } },
+          {
+            label: '直接导入为歌单',
+            primary: true,
+            onClick: () => {
+              try {
+                const pl = importPlaylistJsonData(data, baseName || '导入的歌单');
+                toastSuccess(`已导入：新增 ${pl.__added} 首${pl.__skipped ? `、跳过重复 ${pl.__skipped} 首` : ''}到「${pl.name}」`);
+              } catch (err) {
+                toastError(`导入失败：${err.message}`);
+              }
+            },
+          },
+        ],
+      });
+      return;
+    }
+    toastError(`导入失败：${e.message}`, { duration: 4500 });
+    openDialog({
+      title: '无法识别的备份文件',
+      desc: e.message || '文件内容不是 BM Free Music 的备份格式。',
+      bodyHTML: '<p style="font-size:13px;color:var(--on-surface-muted)">请使用「导出全部数据」生成的 JSON 文件；如果是歌单链接或单曲列表，请使用歌单迁移功能。</p>',
+      actions: [{ label: '知道了', primary: true }],
+    });
+    return;
+  }
+
+  const cur = store.state;
+  const full = info.fullState;
+  const row = (label, a, b) => `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--outline-variant)"><span>${label}</span><span>${a} → <strong>${b}</strong></span></div>`;
+  const mergeBody = `
+    <p style="margin-bottom:8px;font-size:14px">合并模式会保留现有数据，把备份里的新内容加进来（自动去重）：</p>
+    ${row('歌单数量', cur.playlists.length, cur.playlists.length + info.counts.playlistsAdded)}
+    ${row('喜欢曲目', cur.liked.length, cur.liked.length + info.counts.likedAdded)}
+    ${row('最近播放', cur.recent.length, Math.min(100, cur.recent.length + info.counts.recentAdded))}
+    <p style="margin-top:8px;font-size:12px;color:var(--on-surface-muted)">歌单跳过同名/同 ID 重复 ${info.counts.playlistsSkipped} 个，喜欢跳过重复 ${info.counts.likedSkipped} 首；设置与账号会与备份合并。</p>`;
+
+  const fullBody = `
+    <p style="margin-bottom:8px;font-size:14px;color:var(--error)"><strong>完整恢复会覆盖当前全部数据</strong>，当前多余的歌单/喜欢/记录将被删除：</p>
+    ${row('歌单数量', cur.playlists.length, (full.playlists || []).length)}
+    ${row('喜欢曲目', cur.liked.length, (full.liked || []).length)}
+    ${row('最近播放', cur.recent.length, (full.recent || []).length)}
+    ${row('队列曲目', cur.queue.length, (full.queue || []).length)}
+    <p style="margin-top:8px;font-size:12px;color:var(--on-surface-muted)">设置、外观、账号凭证、播放进度索引也会整体替换为备份文件中的值。</p>`;
+
+  openDialog({
+    title: mode === 'full' ? '确认完整恢复？' : '确认导入方式',
+    desc: `文件歌单 ${Array.isArray(data.playlists) ? data.playlists.length : 0} 个、喜欢 ${Array.isArray(data.liked) ? data.liked.length : 0} 首`,
+    bodyHTML: `<div style="max-width:460px">${mergeBody}<hr style="margin:12px 0;border:none;border-top:1px solid var(--outline-variant)">${fullBody}</div>`,
+    actions: [
+      { label: '取消' },
+      {
+        label: '完整恢复（覆盖）',
+        onClick: () => {
+          try {
+            store.importData(data, { merge: false });
+            toastSuccess('已按备份完整恢复数据');
+            renderData(root);
+          } catch (err) {
+            toastError(`恢复失败：${err.message}`);
+          }
+        },
+      },
+      {
+        label: '合并导入',
+        primary: true,
+        onClick: () => {
+          try {
+            store.importData(data, { merge: true });
+            toastSuccess(`合并完成：新增歌单 ${info.counts.playlistsAdded} 个、喜欢 ${info.counts.likedAdded} 首`);
+            renderData(root);
+          } catch (err) {
+            toastError(`导入失败：${err.message}`);
+          }
+        },
+      },
+    ],
+  });
+}
+
 /* ==========================================================================
    关于
    ========================================================================== */
@@ -784,9 +793,9 @@ async function renderAbout(root) {
           <div class="about-card" style="border:none;padding:0;width:100%">
             <img src="./assets/icon-192.png" alt="" style="border-radius:14px;box-shadow:var(--shadow-1)">
             <div style="flex:1;min-width:0">
-              <div style="font:var(--text-h3);margin-bottom:4px">BM Free Music <span style="color:var(--on-surface-muted);font-weight:400;font-size:13px">v1.2.2</span></div>
+              <div style="font:var(--text-h3);margin-bottom:4px">BM Free Music <span style="color:var(--on-surface-muted);font-weight:400;font-size:13px">v1.4.0</span></div>
               <p style="color:var(--on-surface-muted);font-size:13px;line-height:1.7">
-                多平台聚合音乐播放器 · Material 3 设计语言
+                多平台聚合音乐播放器 · Apple HIG 设计语言
               </p>
               <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                 <span class="source-tag" id="proxyStatus">正在检测本地代理…</span>

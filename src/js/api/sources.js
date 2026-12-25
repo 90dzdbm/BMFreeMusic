@@ -18,6 +18,7 @@
 import { proxyJSON, proxyFetch, streamUrl, imgUrl, looseJSON, localAPI } from './gateway.js';
 import { store, SOURCES, AGG_SOURCE_KEYS } from '../core/store.js';
 import { similarity, normalize, pMap, stripHTML } from '../core/util.js';
+import { baseName } from '../core/ranking.js';
 
 /* ==========================================================================
    工具
@@ -159,6 +160,20 @@ export const netease = {
       if (url) return { url: streamUrl(url, 'https://music.163.com/'), rawUrl: url };
     } catch { /* 走外链兜底 */ }
 
+    // 青桔解析（第三方，用网易 id 换直链）：enhance 拿不到时先试它，能拿到完整音频
+    try {
+      const qj = await proxyJSON('https://metings.qjqq.cn/Song_V1', {
+        method: 'POST',
+        body: `url=${encodeURIComponent(track.id)}&level=${level === 'standard' ? 'exhigh' : level}&type=json`,
+        referer: 'https://metings.qjqq.cn/',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': NETEASE_UA },
+      });
+      const qjUrl = qj?.data?.url || qj?.url || (typeof qj?.data === 'string' ? qj.data : '');
+      if (typeof qjUrl === 'string' && /^https?:\/\//.test(qjUrl)) {
+        return { url: streamUrl(qjUrl, 'https://music.163.com/'), rawUrl: qjUrl };
+      }
+    } catch { /* 继续走外链兜底 */ }
+
     const fallback = `https://music.163.com/song/media/outer/url?id=${track.id}.mp3`;
     // outer url 对下架/付费曲目会返回一个 HTML 提示页，必须探测 content-type
     try {
@@ -220,18 +235,17 @@ function qqCookie() {
 
 export const qq = {
   async search(kw, { limit = 30, page = 1 } = {}) {
-    // 注意：u.y.qq.com 的 musicu.fcg 只接受 GET + data= 形式（POST 会被静默返回空列表）
-    const payload = {
-      comm: { ct: '19', cv: '1859', uin: '0' },
-      req: {
-        method: 'DoSearchForQQMusicDesktop',
-        module: 'music.search.SearchCgiService',
-        param: { grp: 1, num_per_page: limit, page_num: page, query: kw, search_type: 0 },
-      },
-    };
-    const url = `https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&data=${encodeURIComponent(JSON.stringify(payload))}`;
+    // u.y.qq.com 的 musicu.fcg 在无登录态时经常返回空列表；
+    // search_for_qq_cp 是手机 QQ 的搜索接口，匿名也能稳定出结果（返回字段为 songmid/songname/singer/interval）。
+    const params = new URLSearchParams({
+      g_tk: '5381', uin: '123456', format: 'json', inCharset: 'utf-8', outCharset: 'utf-8',
+      notice: '0', platform: 'h5', needNewCode: '1', w: kw, zhidaqu: '1', catZhida: '1',
+      t: '0', flag: '1', ie: 'utf-8', sem: '1', aggr: '0',
+      perpage: String(limit), n: String(limit), p: String(page), remoteplace: 'txt.mqq.all',
+    });
+    const url = `https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?${params.toString()}`;
     const data = await proxyJSON(url, { referer: QQ_REF, cookie: qqCookie(), headers: { 'user-agent': QQ_UA } });
-    const list = data?.req?.data?.body?.song?.list || [];
+    const list = data?.data?.song?.list || [];
     return list.map(qqTrack).filter((t) => t.id);
   },
 
@@ -481,7 +495,7 @@ export const migu = {
       album: s.albums?.[0]?.name || s.albumName || '',
       duration: Number(s.duration || s.length) || 0,
       cover: miguCover(s),
-      extra: { copyrightId: s.copyrightId, contentId: s.contentId },
+      extra: { copyrightId: s.copyrightId, contentId: s.contentId, lrcUrl: s.lyricUrl || '' },
     })).filter((t) => t.id);
   },
 
@@ -496,6 +510,7 @@ export const migu = {
       album: s.albumName || '',
       duration: Number(s.duration) || 0,
       cover: miguCover(s),
+      extra: { copyrightId: s.copyrightId, contentId: s.contentId, lrcUrl: s.lyricUrl || '' },
     })).filter((t) => t.id);
     return {
       id: String(id), source: 'migu',
@@ -506,12 +521,55 @@ export const migu = {
     };
   },
 
-  async resolve() {
-    throw new Error('咪咕音频地址需要鉴权，已自动尝试其它音源');
+  async resolve(track) {
+    const copyrightId = track.extra?.copyrightId || '';
+    const contentId = track.extra?.contentId || track.id || '';
+    if (!copyrightId || !contentId) throw new Error('咪咕曲目缺少版权信息');
+    // MIGUM3.0 的 listen 接口匿名即可拿到 PQ/LQ/HQ/SQ 的试听或完整地址，逐个音质降级尝试
+    for (const tf of ['SQ', 'HQ', 'PQ', 'LQ']) {
+      try {
+        const url = 'https://app.c.nf.migu.cn/MIGUM3.0/strategy/pc/listen/v1.0?scene=&netType=01&resourceType=2'
+          + `&copyrightId=${encodeURIComponent(copyrightId)}&contentId=${encodeURIComponent(contentId)}&toneFlag=${tf}`;
+        const data = await proxyJSON(url, {
+          referer: 'https://music.migu.cn/',
+          headers: { 'user-agent': MG_UA, channel: '0146951', uid: '1234' },
+        });
+        const raw = String(data?.data?.url || data?.data?.playUrl || '').replace(/\+/g, '%2B');
+        if (raw) {
+          return {
+            url: streamUrl(raw, 'https://music.migu.cn/'),
+            rawUrl: raw,
+            cover: miguCover(data?.data || {}) || undefined,
+            lrcUrl: data?.data?.lrcUrl || '',
+          };
+        }
+      } catch { /* 换下一个音质 */ }
+    }
+    throw new Error('咪咕未返回可用播放地址（可能需要会员或已下架）');
   },
 
-  async lyric() {
-    return { lrc: '', tlyric: '' };
+  async lyric(track) {
+    let lrcUrl = track.extra?.lrcUrl || '';
+    if (!lrcUrl && track.extra?.copyrightId && track.extra?.contentId) {
+      try {
+        const url = 'https://app.c.nf.migu.cn/MIGUM3.0/strategy/pc/listen/v1.0?scene=&netType=01&resourceType=2'
+          + `&copyrightId=${encodeURIComponent(track.extra.copyrightId)}&contentId=${encodeURIComponent(track.extra.contentId)}&toneFlag=HQ`;
+        const data = await proxyJSON(url, {
+          referer: 'https://music.migu.cn/',
+          headers: { 'user-agent': MG_UA, channel: '0146951', uid: '1234' },
+        });
+        lrcUrl = data?.data?.lrcUrl || '';
+      } catch { /* 没有歌词就交给全局兜底 */ }
+    }
+    if (!lrcUrl) return { lrc: '', tlyric: '' };
+    try {
+      const r = await proxyFetch(lrcUrl.replace(/^\/\//, 'https://'), {
+        referer: 'https://music.migu.cn/', headers: { 'user-agent': MG_UA },
+      });
+      return { lrc: r.text || '', tlyric: '' };
+    } catch {
+      return { lrc: '', tlyric: '' };
+    }
   },
 };
 
@@ -551,8 +609,58 @@ export const bilibili = {
     return list.map(biliTrack).filter((t) => t.id);
   },
 
-  async playlist() {
-    throw new Error('B 站收藏夹需要登录 Cookie，请在「平台账号」中绑定');
+  async playlist(id) {
+    const rawId = String(id || '').trim();
+    if (!rawId || /^am/i.test(rawId) || !/^\d+$/.test(rawId)) {
+      throw new Error('暂不支持该类型的 B 站歌单（目前仅支持数字 fid 的收藏夹，不支持音频歌单 am… / 合集 ml…）');
+    }
+    const cookie = BILI_COOKIE();
+    if (!store.getAccount('bilibili')?.cookie) {
+      throw new Error('读取 B 站收藏夹需要先在「平台账号」绑定 B 站 Cookie（登录后 F12 复制），音频歌单暂不支持');
+    }
+    const all = [];
+    let page = 1;
+    let title = '';
+    for (; page <= 5; page++) {
+      const url = `https://api.bilibili.com/x/v3/fav/resource/list?media_id=${encodeURIComponent(rawId)}&ps=100&pn=${page}`;
+      const res = await proxyJSON(url, {
+        referer: `https://space.bilibili.com/favlist?fid=${rawId}`,
+        cookie,
+        headers: { 'user-agent': BILI_UA },
+      });
+      if (res?.code === -101 || res?.code === -111) {
+        throw new Error('B 站登录状态已失效（未登录），请到「平台账号」重新绑定 Cookie');
+      }
+      if (res?.code !== 0 || !res.data) {
+        throw new Error(res?.message || 'B 站收藏夹读取失败（请确认收藏夹公开且 Cookie 有效）');
+      }
+      title = title || res.data?.info?.title || `B站收藏夹 ${rawId}`;
+      const medias = Array.isArray(res.data.medias) ? res.data.medias : [];
+      for (const m of medias) {
+        if (!m || m.attr === 1) continue; // attr=1 已失效稿件
+        const bvid = m.bvid || m.bv_id || '';
+        if (!bvid) continue; // 音频/文章等非视频条目跳过
+        all.push(biliTrack({
+          bvid,
+          title: m.title,
+          author: m.upper?.name || m.upper || 'B站 UP 主',
+          pic: m.cover,
+          duration: Number(m.duration) || 0,
+          aid: m.id,
+        }));
+      }
+      if (!res.data.has_more || !medias.length) break;
+    }
+    return {
+      id: rawId,
+      source: 'bilibili',
+      name: title || `B站收藏夹 ${rawId}`,
+      desc: '',
+      cover: all[0]?.cover || '',
+      creator: '',
+      trackCount: all.length,
+      tracks: all,
+    };
   },
 
   async resolve(track) {
@@ -583,6 +691,108 @@ export const bilibili = {
 
   async lyric() {
     return { lrc: '', tlyric: '' };
+  },
+};
+
+/* ==========================================================================
+   6.5 Hi歌曲（higequ.com）—— 网页解析型音源
+   实测：热门华语流行 / 冷门摇滚 / 前卫摇滚 的完整率、封面、歌词命中都很高，
+   作为「原平台付费/无版权」时的主力备用音源。
+   ========================================================================== */
+const HIGEQU_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36';
+const HIGEQU_REF = 'https://higequ.com/';
+
+function stripHTMLSoft(html) {
+  return String(html || '')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseHigequSearch(html) {
+  const out = [];
+  const blocks = String(html || '').split(/class="result-item"/).slice(1);
+  for (const b of blocks) {
+    const chunk = b.slice(0, 3500);
+    const rid = (b.match(/data-rid="([^"]+)"/) || [])[1] || (chunk.match(/data-rid="([^"]+)"/) || [])[1];
+    const name = stripHTMLSoft((chunk.match(/class="result-title"[^>]*>([\s\S]*?)<\/div>/) || [])[1]);
+    const artist = stripHTMLSoft((chunk.match(/class="result-artist"[^>]*>([\s\S]*?)<\/div>/) || [])[1])
+      .split('&').map((s) => s.trim()).filter(Boolean).join(' / ');
+    const album = stripHTMLSoft((chunk.match(/class="result-album"[^>]*>([\s\S]*?)<\/div>/) || [])[1])
+      .replace(/^专辑[:：]\s*/, '');
+    if (rid && name) {
+      out.push(makeTrack('higequ', {
+        id: rid, name, artist: artist || '未知歌手', album, duration: 0, cover: '',
+        extra: { rid },
+      }));
+    }
+  }
+  return out;
+}
+
+/** 从播放页 HTML 里解析出音频地址、封面与歌词 */
+function parseHigequPlayer(html) {
+  const page = String(html || '');
+  let raw = (page.match(/https?:\/\/[^\s"'<>]+\.(?:mp3|m4a|flac)(?:\?[^\s"'<>]*)?/i) || [])[0] || '';
+  if (!raw) {
+    const cands = [];
+    const b1 = page.match(/(?:encodedUrl|code)\s*=\s*["']([A-Za-z0-9+/=]{20,})["']/);
+    if (b1) cands.push(b1[1]);
+    for (const m of page.matchAll(/["']([A-Za-z0-9+/=]{40,})["']/g)) cands.push(m[1]);
+    for (const b of cands) {
+      try {
+        const d = atob(b).trim();
+        if (/^https?:\/\/\S+/.test(d) && !/\s/.test(d)) { raw = d; break; }
+      } catch { /* 不是 base64 */ }
+    }
+  }
+  const coverMatch = page.match(/id="album-cover"[^>]*src="([^"]+)"/) || page.match(/src="([^"]+)"[^>]*id="album-cover"/);
+  let cover = coverMatch ? coverMatch[1] : '';
+  if (cover.startsWith('//')) cover = `https:${cover}`;
+  const lines = [];
+  for (const m of page.matchAll(/class="lyric-line"[^>]*data-time="([\d.]+)"[^>]*>([\s\S]*?)<\/[^>]+>/g)) {
+    const t = Number(m[1]) || 0;
+    const mm = String(Math.floor(t / 60)).padStart(2, '0');
+    const ss = (t % 60).toFixed(2).padStart(5, '0');
+    lines.push(`[${mm}:${ss}]${stripHTMLSoft(m[2])}`);
+  }
+  return { raw, cover, lrc: lines.join('\n') };
+}
+
+export const higequ = {
+  async search(kw, { limit = 30, page = 1 } = {}) {
+    const r = await proxyFetch(`https://higequ.com/s/${encodeURIComponent(kw)}/${page}/`, {
+      referer: HIGEQU_REF,
+      headers: { 'user-agent': HIGEQU_UA },
+      timeout: 12000,
+    });
+    return parseHigequSearch(r.text).slice(0, limit);
+  },
+
+  async resolve(track) {
+    const rid = track.extra?.rid || track.id;
+    const r = await proxyFetch(`https://higequ.com/player/${encodeURIComponent(rid)}/`, {
+      referer: HIGEQU_REF,
+      headers: { 'user-agent': HIGEQU_UA },
+      timeout: 12000,
+    });
+    const { raw, cover } = parseHigequPlayer(r.text);
+    if (!raw) throw new Error('Hi歌曲未解析到音频地址');
+    return { url: streamUrl(raw, HIGEQU_REF), rawUrl: raw, cover };
+  },
+
+  async lyric(track) {
+    const rid = track.extra?.rid || track.id;
+    const r = await proxyFetch(`https://higequ.com/player/${encodeURIComponent(rid)}/`, {
+      referer: HIGEQU_REF,
+      headers: { 'user-agent': HIGEQU_UA },
+      timeout: 12000,
+    });
+    return { lrc: parseHigequPlayer(r.text).lrc, tlyric: '' };
   },
 };
 
@@ -635,7 +845,7 @@ export const gequhai = aggregatorSource('gequhai');
    统一入口
    ========================================================================== */
 export const SOURCE_IMPL = {
-  netease, qq, kugou, kuwo, migu, bilibili,
+  netease, qq, kugou, kuwo, migu, bilibili, higequ,
   gequbao, xiagebao, gequhai,
 };
 
@@ -755,7 +965,60 @@ export async function quickAudioCheck(url, timeout = 9000) {
   }
 }
 
-/** 解析播放地址：原源 → 聚合站 → 其它音源，逐级降级（换源结果都会先验一次） */
+/* --------------------------------------------------------------------------
+   时长探测：识别「30 秒试听片段」
+   很多平台（QQ、酷狗、咪咕…）对会员曲目只给 30 秒试听地址，Content-Type 没问题，
+   只看文件头分不出来。这里用离屏 <audio> 读真实时长，再和曲目元数据里的时长对比。
+   -------------------------------------------------------------------------- */
+const probeCache = new Map();
+
+/** 用离屏 <audio> 读取真实时长（毫秒）。读不到返回 0（按未知处理，不拦播放） */
+export function probeDurationMs(url, timeout = 9000) {
+  if (!url || typeof Audio === 'undefined') return Promise.resolve(0);
+  if (probeCache.has(url)) return Promise.resolve(probeCache.get(url));
+  return new Promise((resolve) => {
+    let done = false;
+    const a = new Audio();
+    const finish = (ms) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      a.onloadedmetadata = null;
+      a.onerror = null;
+      try { a.removeAttribute('src'); a.load(); } catch { /* noop */ }
+      probeCache.set(url, ms);
+      resolve(ms);
+    };
+    const timer = setTimeout(() => finish(0), timeout);
+    a.preload = 'metadata';
+    a.muted = true;
+    a.onloadedmetadata = () => {
+      const d = a.duration;
+      finish(Number.isFinite(d) && d > 0 ? Math.round(d * 1000) : 0);
+    };
+    a.onerror = () => finish(0);
+    a.src = url;
+  });
+}
+
+const SHORT_AUDIO_MS = 45000;
+
+/**
+ * 判定一段音频是完整曲目还是试听片段。
+ *   · 真实时长 > 45 秒 → 完整
+ *   · ≤ 45 秒且曲目元数据更长（> 45 秒）→ 试听片段
+ *   · 元数据缺失或本身也是短曲 → 先标为可疑，交给多平台对比后再决定
+ */
+export function classifyDuration(actualMs, expectedMs = 0) {
+  if (!actualMs) return { ok: true, unknown: true, trial: false };
+  if (actualMs > SHORT_AUDIO_MS) return { ok: true, trial: false };
+  const actualSec = Math.round(actualMs / 1000);
+  const expSec = Math.round((Number(expectedMs) || 0) / 1000);
+  if (expSec > 45) return { ok: false, trial: true, reason: `试听片段（${actualSec} 秒，完整曲目约 ${expSec} 秒）` };
+  return { ok: false, trial: true, reason: `音频过短（${actualSec} 秒，疑似试听片段）` };
+}
+
+/** 解析播放地址：原源 → 聚合站 → 其它音源，逐级降级（换源结果都会先验一次，试听片段会被跳过） */
 export async function resolveTrack(track, opts = {}) {
   if (track.source === 'local' && track.extra?.blobUrl) {
     return { url: track.extra.blobUrl, rawUrl: track.extra.blobUrl };
@@ -775,18 +1038,49 @@ export async function resolveTrack(track, opts = {}) {
   const impl = SOURCE_IMPL[track.source];
   if (!impl) throw new Error(`未知音源 ${track.source}`);
 
+  const errors = [];
+  let trialCandidate = null; // { res, matched, actualMs, reason }：所有平台都只有片段时兜底
   let lastError = '';
+
+  /**
+   * 校验一个候选地址：先确认是音频，再探真实时长判断是否完整。
+   * 完整 → 返回结果；试听/太短 → 记到 trialCandidate 并返回 null，让调用方继续换源。
+   */
+  const evaluate = async (res, matched, expectedMs) => {
+    if (!res?.url) { errors.push('没有拿到播放地址'); return null; }
+    if (!(await quickAudioCheck(res.url))) { errors.push('返回的地址无法播放'); return null; }
+    const actualMs = await probeDurationMs(res.url);
+    const v = classifyDuration(actualMs, expectedMs);
+    if (v.ok) {
+      if (matched) { res.fallbackFrom = track.source; res.matched = matched; }
+      if (actualMs) res.actualDuration = actualMs;
+      return res;
+    }
+    errors.push(v.reason);
+    if (!trialCandidate) trialCandidate = { res, matched, actualMs, reason: v.reason };
+    return null;
+  };
+
   try {
     const direct = await impl.resolve(track, { quality: store.settings.quality });
-    // 原源直接给的结果也不再盲信：确认是音频才交出去
-    if (await quickAudioCheck(direct.url)) return direct;
-    lastError = `${SOURCES[track.source]?.name || track.source} 返回的地址无法播放`;
+    const out = await evaluate(direct, null, track.duration);
+    if (out) return out;
   } catch (e) {
-    if (opts.allowFallback === false) throw e;
     lastError = e.message;
+    errors.push(e.message);
+    if (opts.allowFallback === false) throw e;
   }
-
-  const errors = [lastError || '原音源不可用'];
+  if (opts.allowFallback === false) {
+    // 不换源时，原源只给到试听片段也照样返回（由播放器提示用户）
+    if (trialCandidate && !trialCandidate.matched) {
+      const { res, actualMs, reason } = trialCandidate;
+      res.trial = true;
+      res.trialReason = reason;
+      if (actualMs) res.actualDuration = actualMs;
+      return res;
+    }
+    throw new Error(lastError || errors[errors.length - 1] || '原音源不可用');
+  }
 
   // 第 1 级：聚合站（歌曲宝 / 下歌宝 / 歌曲海）
   if (!AGG_SOURCE_KEYS.includes(track.source)) {
@@ -794,10 +1088,8 @@ export async function resolveTrack(track, opts = {}) {
       const agg = await findAggregatorMatch(track);
       if (agg) {
         const res = await SOURCE_IMPL[agg.source].resolve(agg, { quality: store.settings.quality });
-        if (await quickAudioCheck(res.url)) {
-          return { ...res, fallbackFrom: track.source, matched: agg };
-        }
-        errors.push(`${SOURCES[agg.source]?.short} 地址不可用`);
+        const out = await evaluate(res, agg, agg.duration || track.duration);
+        if (out) return out;
       }
     } catch (err) {
       errors.push(err.message);
@@ -809,17 +1101,24 @@ export async function resolveTrack(track, opts = {}) {
   for (const alt of alternatives) {
     try {
       const res = await SOURCE_IMPL[alt.source].resolve(alt, { quality: store.settings.quality });
-      if (!(await quickAudioCheck(res.url))) {
-        errors.push(`${SOURCES[alt.source]?.short} 地址不可用`);
-        continue;
-      }
-      return { ...res, fallbackFrom: track.source, matched: alt };
+      const out = await evaluate(res, alt, alt.duration || track.duration);
+      if (out) return out;
     } catch (err) {
       errors.push(err.message);
     }
   }
 
-  throw new Error(`所有音源都无法播放（${errors[errors.length - 1]}）`);
+  // 多平台对比后：如果确实找不到完整音源，但有一个能播的片段，就把它交给播放器并标记 trial
+  if (trialCandidate) {
+    const { res, matched, actualMs, reason } = trialCandidate;
+    if (matched) { res.fallbackFrom = track.source; res.matched = matched; }
+    res.trial = true;
+    res.trialReason = reason;
+    if (actualMs) res.actualDuration = actualMs;
+    return res;
+  }
+
+  throw new Error(`所有音源都无法播放（${errors[errors.length - 1] || lastError || '未知错误'}）`);
 }
 
 /** 在其它常规音源里找同名歌曲，按相似度倒序返回前若干个候选 */
@@ -881,36 +1180,61 @@ export async function probePlayable(track) {
     return { ok: false, reason: e.message };
   }
   if (!res?.url) return { ok: false, reason: '没有拿到播放地址' };
+  if (res.trial) {
+    return {
+      ok: false,
+      trial: true,
+      reason: res.trialReason || '只有试听片段',
+      via: res.matched?.source || track.source,
+      matched: res.matched || null,
+      actualDuration: res.actualDuration || 0,
+    };
+  }
+  return {
+    ok: true,
+    via: res.matched?.source || track.source,
+    matched: res.matched || null,
+    actualDuration: res.actualDuration || 0,
+    url: res.url,
+  };
+}
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 12000);
+/** 酷狗歌词兜底：按「歌名 歌手」搜索歌词（酷狗歌词库命中率很高） */
+async function kugouLyricByKeyword(track) {
+  const kw = `${baseName(track.name)} ${String(track.artist || '').split('/')[0]}`.trim();
+  if (!kw) return '';
   try {
-    const probe = await fetch(res.url, {
-      method: 'GET',
-      headers: { Range: 'bytes=0-1' },
-      signal: ctrl.signal,
-    });
-    const ct = (probe.headers.get('content-type') || '').toLowerCase();
-    if (!/audio|octet-stream|mpegurl|mp4|video/.test(ct)) {
-      return { ok: false, reason: `返回的不是音频（${ct || '未知类型'}）` };
-    }
-    return { ok: true, via: res.matched?.source || track.source, url: res.url };
-  } catch (e) {
-    return { ok: false, reason: e.message.includes('abort') ? '探测超时' : e.message };
-  } finally {
-    clearTimeout(timer);
+    const s = await proxyJSON(
+      `https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=${encodeURIComponent(kw)}&duration=&hash=`,
+      { referer: 'https://www.kugou.com/', headers: { 'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148' } },
+    );
+    const cand = s?.candidates?.[0];
+    if (!cand) return '';
+    const dl = await proxyJSON(
+      `https://lyrics.kugou.com/download?ver=1&client=pc&id=${cand.id}&accesskey=${cand.accesskey}&fmt=lrc&charset=utf8`,
+      { referer: 'https://www.kugou.com/', headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' } },
+    );
+    if (!dl?.content) return '';
+    try { return decodeURIComponent(escape(atob(dl.content))); } catch { return atob(dl.content); }
+  } catch {
+    return '';
   }
 }
 
-/** 取歌词 */
+/** 取歌词：原音源优先，拿不到时用酷狗歌词兜底 */
 export async function getLyric(track) {
+  let res = { lrc: '', tlyric: '' };
   const impl = SOURCE_IMPL[track.source];
-  if (!impl?.lyric) return { lrc: '', tlyric: '' };
-  try {
-    return await impl.lyric(track);
-  } catch {
-    return { lrc: '', tlyric: '' };
+  if (impl?.lyric) {
+    try {
+      res = (await impl.lyric(track)) || res;
+    } catch { /* 走全局兜底 */ }
   }
+  if (!res?.lrc || !String(res.lrc).trim()) {
+    const lrc = await kugouLyricByKeyword(track);
+    if (lrc) res = { lrc, tlyric: res?.tlyric || '' };
+  }
+  return res || { lrc: '', tlyric: '' };
 }
 
 /** 解析 LRC 文本为 [{t, text}] */

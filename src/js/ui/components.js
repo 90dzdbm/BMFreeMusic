@@ -199,7 +199,7 @@ export function openDialog({ title, desc = '', bodyHTML = '', actions = [], widt
   const actionsEl = scrim.querySelector('.dialog__actions');
   actions.forEach((a) => {
     const btn = document.createElement('button');
-    btn.className = `btn ${a.primary ? 'btn--filled' : 'btn--text'}`;
+    btn.className = `btn ${a.danger ? 'btn--danger' : a.primary ? 'btn--filled' : 'btn--text'}`;
     btn.textContent = a.label;
     btn.addEventListener('click', async () => {
       if (a.onClick) {
@@ -254,6 +254,7 @@ export function confirmDialog({ title, desc = '', okLabel = '确定', danger = f
         {
           label: okLabel,
           primary: !danger,
+          danger,
           onClick: () => resolve(true),
         },
       ],

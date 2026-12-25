@@ -4,9 +4,10 @@
 
 import { store, SOURCES } from '../core/store.js';
 import { searchAll } from '../api/sources.js';
-import { tracklistHTML, skeletonTracks, emptyState } from '../ui/components.js';
+import { trackRowHTML, registerList, skeletonTracks, emptyState } from '../ui/components.js';
 import { esc } from '../core/util.js';
-import { dedupeAndRank, variantInfo } from '../core/ranking.js';
+import { groupResults } from '../core/ranking.js';
+import { player } from '../core/player.js';
 import { icon } from '../ui/icons.js';
 import { toastError } from '../ui/toast.js';
 
@@ -44,6 +45,7 @@ export async function render(root, params) {
   const meta = root.querySelector('#searchMeta');
   let activeSources = new Set(enabled);
   let allResults = [];
+  let groups = [];
 
   store.addSearchHistory(q);
 
@@ -65,16 +67,13 @@ export async function render(root, params) {
     const fastList = sources.filter((x) => FAST.includes(x));
     const slowList = sources.filter((x) => !FAST.includes(x));
 
-    const apply = (partial, append) => {
+    // 快/慢两组并发渐进返回，必须始终合并进 allResults（只在 load 开头清空），
+    // 否则慢组（或后返回的一组）会把另一组结果整个覆盖掉。
+    const apply = (partial) => {
       if (token !== loadToken) return;
-      if (append) {
-        const seen = new Set(allResults.map((t) => t.key));
-        allResults = allResults.concat(partial.filter((t) => !seen.has(t.key)));
-      } else {
-        allResults = partial;
-      }
-      // 去重 + 原曲优先排序
-      allResults = dedupeAndRank(allResults, store.settings.prefSources || []);
+      const seen = new Set(allResults.map((t) => t.key));
+      const extra = (partial || []).filter((t) => t && t.key && !seen.has(t.key));
+      allResults = allResults.concat(extra);
       paint();
     };
 
@@ -82,14 +81,14 @@ export async function render(root, params) {
     if (fastList.length) {
       jobs.push(
         searchAll(q, { sources: fastList, limit })
-          .then((list) => apply(list, false))
+          .then((list) => apply(list))
           .catch(() => {}),
       );
     }
     if (slowList.length) {
       jobs.push(
         searchAll(q, { sources: slowList, limit })
-          .then((list) => apply(list, true))
+          .then((list) => apply(list))
           .catch(() => {}),
       );
     }
@@ -120,16 +119,60 @@ export async function render(root, params) {
     }
     const grouped = {};
     allResults.forEach((t) => { (grouped[t.source] ||= []).push(t); });
-    const variants = allResults.filter((t) => variantInfo(t).variant).length;
+    // 一首歌一行：把「歌名 + 歌手」相同的跨平台结果合成一组，行尾列出所有来源
+    groups = groupResults(allResults, store.settings.prefSources || []);
+    const variants = groups.filter((g) => g.variant).length;
     const summary = Object.entries(grouped)
       .map(([s, arr]) => `${SOURCES[s]?.short || s} ${arr.length}`)
       .join(' · ');
     meta.textContent = variants
-      ? `${allResults.length} 条结果（${variants} 条为变体版本）— ${summary}`
-      : `${allResults.length} 条结果 — ${summary}`;
-    body.innerHTML = tracklistHTML(allResults, { showAlbum: true });
+      ? `${groups.length} 首歌（${variants} 个其他版本）— ${summary}`
+      : `${groups.length} 首歌 — ${summary}`;
+
+    const primaries = groups.map((g) => g.primary);
+    const listId = registerList(primaries);
+    const head = `
+      <div class="tracklist__head">
+        <span style="text-align:center">#</span>
+        <span>标题</span>
+        <span>音源</span>
+        <span style="text-align:right">时长</span>
+        <span></span>
+      </div>`;
+    body.innerHTML = head + groups.map((g, i) => trackRowHTML(g.primary, {
+      index: i,
+      listId,
+      liked: store.isLiked(g.primary),
+      showAlbum: false,
+      showSource: false,
+    })).join('');
+
+    // 每行的第三栏（原「专辑」）换成多平台来源按钮：点角标即用该平台播放
+    body.querySelectorAll('.track').forEach((rowEl, i) => {
+      const g = groups[i];
+      const cell = rowEl.querySelector('.track__album');
+      if (!cell || !g) return;
+      cell.classList.add('track__sources');
+      cell.innerHTML = g.tracks.map((t) => `
+        <button type="button" class="src-chip" data-pick-src="${esc(t.key)}" data-src="${esc(t.source)}"
+                title="${esc(SOURCES[t.source]?.name || t.source)}">${esc(SOURCES[t.source]?.short || t.source)}</button>`).join('');
+    });
     updateChips(grouped);
   }
+
+  // 点来源角标：用该平台的版本播放（阻止冒泡，避免又被行点击接管）
+  body.addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-pick-src]');
+    if (!chip) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rowEl = chip.closest('.track');
+    const idx = Number(rowEl?.dataset.index);
+    const g = groups[idx];
+    const track = g?.tracks.find((t) => t.key === chip.dataset.pickSrc);
+    if (!track) return;
+    player.playTrack(track, { queue: groups.map((x) => x.primary), index: idx });
+  });
 
   /** 在音源筛选按钮上显示各自命中数量，没命中的置灰 */
   function updateChips(grouped) {

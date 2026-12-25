@@ -4,6 +4,8 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Environment;
 
+import org.json.JSONObject;
+
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -16,13 +18,14 @@ import java.nio.charset.Charset;
  * 放不进去（没有权限、目录建不出来）就换一个统一路径，优先级依次降低：
  *
  *   1. /sdcard/BMFreeMusic/bmfm_config.json      ← 手机存储/BMFreeMusic
- *   2. /sdcard/Android/data/<pkg>/files/BMFreeMusic/bmfm_config.json
- *   3. <应用私有目录>/BMFreeMusic/bmfm_config.json
- *   4. SharedPreferences（最后的兜底，永远可用）
+ *   2. /sdcard/Documents/BMFreeMusic/bmfm_config.json
+ *   3. /sdcard/Android/data/<pkg>/files/BMFreeMusic/bmfm_config.json
+ *   4. <应用私有目录>/BMFreeMusic/bmfm_config.json
+ *   5. SharedPreferences（兜底，永远可用）
  *
- * 写：永远写第一个能写成功的路径（新配置覆盖旧配置）。
- * 读：按上面的顺序扫描，取「最后修改时间最新」的那一份，
- *     这样从旧版本升级上来时，老目录里的配置也能被读到并迁移到新位置。
+ * 写：写入所有可写候选路径 + SharedPreferences（保持多份同步，避免某路径权限变化后残留旧数据）。
+ * 读：汇总全部候选文件和 SharedPreferences，按内容里的 _savedAt 时间戳（缺失时退回文件 mtime）
+ *     取最新的一份有效 JSON，而不是只比较某个文件的 lastModified。
  */
 public class ConfigStore {
 
@@ -101,6 +104,17 @@ public class ConfigStore {
     /* ------------------------------------------------------------------
        读
        ------------------------------------------------------------------ */
+    /** 提取配置的保存时间：优先 JSON 里的 _savedAt，缺失时用文件 lastModified */
+    private long savedAtOf(String json, long fallback) {
+        try {
+            JSONObject o = new JSONObject(json);
+            long ts = o.optLong("_savedAt", 0);
+            return ts > 0 ? ts : fallback;
+        } catch (Throwable t) {
+            return -1; // 不是有效 JSON 对象，跳过
+        }
+    }
+
     public String load() {
         long best = -1;
         String bestJson = null;
@@ -109,24 +123,29 @@ public class ConfigStore {
         for (File f : list) {
             if (f == null || !f.exists()) continue;
             try {
-                long m = f.lastModified();
-                if (m <= best) continue;          // 只留最新的那份
                 String s = readAll(f);
-                if (s != null && s.length() > 1) {
-                    best = m;
+                if (s == null || s.length() < 2) continue;
+                long ts = savedAtOf(s, f.lastModified());
+                if (ts > best) {
+                    best = ts;
                     bestJson = s;
                 }
             } catch (Throwable ignored) { }
         }
 
-        if (bestJson != null) return bestJson;
-
-        // 都没有就用 SharedPreferences 兜底
+        // SharedPreferences 也纳入比较（不能无条件回退，否则旧 prefs 会盖掉新文件或反之漏掉 prefs 里的新数据）
         try {
-            return prefs.getString(KEY_STATE, "");
-        } catch (Throwable t) {
-            return "";
-        }
+            String ps = prefs.getString(KEY_STATE, "");
+            if (ps != null && ps.length() >= 2) {
+                long ts = savedAtOf(ps, 0);
+                if (ts > best) {
+                    best = ts;
+                    bestJson = ps;
+                }
+            }
+        } catch (Throwable ignored) { }
+
+        return bestJson != null ? bestJson : "";
     }
 
     /* ------------------------------------------------------------------
@@ -134,6 +153,16 @@ public class ConfigStore {
        ------------------------------------------------------------------ */
     public boolean save(String json) {
         if (json == null || json.length() < 2) return false;
+
+        // 保证带有 _savedAt，便于下次 load 判断哪一份最新
+        String outJson = json;
+        try {
+            JSONObject o = new JSONObject(json);
+            if (!o.has("_savedAt") || o.optLong("_savedAt", 0) <= 0) {
+                o.put("_savedAt", System.currentTimeMillis());
+            }
+            outJson = o.toString();
+        } catch (Throwable ignored) { }
 
         boolean wrote = false;
         File[] list = candidates();
@@ -144,15 +173,14 @@ public class ConfigStore {
                 if (dir == null) continue;
                 if (!dir.exists() && !dir.mkdirs()) continue;
                 if (!dir.canWrite()) continue;
-                writeAll(f, json);
-                wrote = true;
-                break;            // 只写第一个能写的路径，新配置覆盖旧配置
+                writeAll(f, outJson);
+                wrote = true;            // 所有可写路径都写，不再写完第一个就 break
             } catch (Throwable ignored) { }
         }
 
-        // 顺便写一份 SharedPreferences，双保险
+        // 同步写一份 SharedPreferences，双保险
         try {
-            prefs.edit().putString(KEY_STATE, json).apply();
+            prefs.edit().putString(KEY_STATE, outJson).apply();
         } catch (Throwable ignored) { }
 
         return wrote;

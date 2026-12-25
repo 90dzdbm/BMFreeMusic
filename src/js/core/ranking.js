@@ -127,6 +127,7 @@ export function sourceRank(track, prefSources = []) {
   if (src === 'kuwo') return 4;
   if (src === 'migu') return 5;
   if (src === 'bilibili') return 6;
+  if (src === 'higequ') return 7;
   return 9;   // 聚合站
 }
 
@@ -179,6 +180,50 @@ export function dedupeAndRank(list, prefSources = []) {
     return String(a.name).localeCompare(String(b.name));
   });
 
+  return out;
+}
+
+/**
+ * 把多平台结果合并成「一首歌一组」（搜索页：一首歌一行 + 多平台来源）。
+ * 同一首歌的不同版本（Live、翻唱、伴奏…）各自成组，并沉到原曲之后。
+ * 每组内 tracks 按音源优先级排序，primary 是默认播放的那条。
+ */
+export function groupResults(list, prefSources = []) {
+  const groups = new Map();
+  for (const t of list) {
+    if (!t) continue;
+    const v = variantInfo(t);
+    const nameKey = normKey(baseName(t.name));
+    const artistKey = normKey(String(t.artist || '').split('/')[0]);
+    const key = v.variant
+      ? `v|${nameKey}|${artistKey}|${normKey(t.name)}`
+      : `o|${nameKey}|${artistKey}`;
+    let g = groups.get(key);
+    if (!g) {
+      g = { key, variant: v.variant, name: baseName(t.name) || t.name, artist: t.artist || '', tracks: [] };
+      groups.set(key, g);
+    }
+    // 同一音源只留一条：音源内部按 betterThan 选更好的
+    const at = g.tracks.findIndex((x) => x.source === t.source);
+    if (at >= 0) {
+      if (betterThan(t, g.tracks[at], prefSources)) g.tracks[at] = t;
+    } else {
+      g.tracks.push(t);
+    }
+  }
+  const out = Array.from(groups.values());
+  for (const g of out) {
+    g.tracks.sort((a, b) => sourceRank(a, prefSources) - sourceRank(b, prefSources));
+    g.primary = g.tracks[0];
+  }
+  out.sort((a, b) => {
+    if (a.variant !== b.variant) return a.variant ? 1 : -1;
+    const ra = sourceRank(a.primary, prefSources);
+    const rb = sourceRank(b.primary, prefSources);
+    if (ra !== rb) return ra - rb;
+    if (a.name.length !== b.name.length) return a.name.length - b.name.length;
+    return String(a.name).localeCompare(String(b.name));
+  });
   return out;
 }
 

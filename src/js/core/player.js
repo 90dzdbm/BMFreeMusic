@@ -4,7 +4,7 @@
  * 负责：队列调度、URL 解析、播放控制、循环/随机、MediaSession、事件广播
  */
 
-import { store } from './store.js';
+import { store, Store } from './store.js';
 import { resolveTrack, getLyric, parseLrc } from '../api/sources.js';
 import { markFailed, clearFailed } from './playfail.js';
 
@@ -16,6 +16,7 @@ class Player {
     this.lyric = { lines: [], raw: '', tlyric: '' };
     this._listeners = new Map();
     this._resolveToken = 0;
+    this._autoplayToken = 0;        // pause()/reset() 递增，阻止正在加载的曲目加载完后又自动播放
     this._waitingGesture = false;   // 自动播放被拦，等待用户手势
     this._bindAudio();
     this._restoreVolume();
@@ -70,6 +71,8 @@ class Player {
     });
 
     a.addEventListener('error', () => {
+      // 主动清空 src（切歌/停止/清空队列）时浏览器也会触发 error，忽略之
+      if (!a.getAttribute('src') || !this.current) return;
       const err = a.error;
       const msg = err ? `音频错误 (code ${err.code})` : '音频加载失败';
       this.state = 'error';
@@ -114,10 +117,24 @@ class Player {
     await this._load(list[idx]);
   }
 
+  /** 停掉并清掉 <audio> 里旧的地址，确保失败/切歌时绝不会继续响上一首 */
+  _clearAudio() {
+    const a = this.audio;
+    try { a.pause(); } catch { /* noop */ }
+    try {
+      a.removeAttribute('src');
+      a.load();
+    } catch { /* noop */ }
+  }
+
   /** 加载并播放 */
   async _load(track, { autoplay = true } = {}) {
     if (!track) return;
     const token = ++this._resolveToken;
+    const apToken = this._autoplayToken;
+
+    // 先停掉旧音频并清 src：解析期间旧歌绝不能再响
+    this._clearAudio();
 
     this.current = track;
     this.state = 'loading';
@@ -125,6 +142,7 @@ class Player {
     this.emit('track', track);
     this.emit('state', this.state);
     this.emit('lyric', this.lyric);
+    this.emit('time', { current: 0, duration: track.duration || 0 });
 
     // 歌词并行拉取
     this._loadLyric(track);
@@ -132,15 +150,17 @@ class Player {
     let res;
     try {
       res = await resolveTrack(track, { allowFallback: true });
+      if (!res || !res.url) throw new Error('没有获取到可用的播放地址');
     } catch (e) {
       if (token !== this._resolveToken) return;
+      this._clearAudio();
       markFailed(track, e.message);
       this.state = 'error';
       this.emit('error', { message: e.message, track });
       this.emit('state', this.state);
       return;
     }
-    if (token !== this._resolveToken) return; // 已被更新的请求取代
+    if (token !== this._resolveToken) return; // 已被更新的请求取代或已清空
 
     clearFailed(track);
     this.emit('playable', track);
@@ -152,17 +172,30 @@ class Player {
     if (res.fallbackFrom) {
       this.emit('fallback', { from: track.source, via: res.matched, track });
     }
+    if (res.trial) {
+      this.emit('trial', { reason: res.trialReason || '仅找到试听片段', track });
+    }
 
+    // 如果加载期间用户暂停了，就不自动播放（保留已加载好的 src 供手动播放）
+    const wantPlay = autoplay && apToken === this._autoplayToken;
     this.audio.src = res.url;
     this.audio.load();
 
-    if (autoplay) {
+    if (wantPlay) {
       try {
         await this.audio.play();
       } catch (e) {
+        if (token !== this._resolveToken) return;
         this._markBlocked(track, e);
         return;
       }
+      if (token !== this._resolveToken) return;
+    } else if (autoplay) {
+      // 加载中途被 pause() 打断
+      this.audio.pause();
+      this.state = 'paused';
+      this.emit('state', this.state);
+      return;
     }
     store.recordPlay(track);
   }
@@ -189,31 +222,101 @@ class Player {
   /* ---------------- 控制 ---------------- */
   async toggle() {
     if (!this.current) {
-      // 没有当前曲目时，从队列或喜欢的歌开始
+      // 没有当前曲目时，从队列或喜欢的歌开始；首次播必须把索引写回队列（否则仍是 -1）
       const q = store.state.queue;
-      if (q.length) return this._load(q[Math.max(0, store.state.queueIndex)]);
+      if (q.length) {
+        const startIdx = store.state.queueIndex >= 0 && store.state.queueIndex < q.length
+          ? store.state.queueIndex : 0;
+        store.state.queueIndex = startIdx;
+        store.save();
+        this.emit('queueindex', startIdx);
+        return this._load(q[startIdx]);
+      }
       if (store.state.liked.length) return this.playList(store.state.liked, 0);
       return;
     }
+    // 上次解析失败或 audio 已无地址：点播放 = 重试当前曲目，而不是去放残留的旧歌
+    if (this.state === 'error' || !this.audio.getAttribute('src')) {
+      this._autoplayToken++;
+      return this._load(this.current);
+    }
     if (this.audio.paused) {
       this._waitingGesture = false;
+      this._autoplayToken++;
       try {
         await this.audio.play();
       } catch (e) {
         this._markBlocked(this.current, e);
       }
     } else {
-      this._waitingGesture = false;
-      this.audio.pause();
+      this.pause();
     }
   }
 
   pause() {
+    this._autoplayToken++;
+    this._waitingGesture = false;
     this.audio.pause();
+    if (this.state === 'loading') {
+      this.state = 'paused';
+      this.emit('state', this.state);
+    }
+  }
+
+  /** 停止播放并彻底清空当前曲目（清空队列时调用，使未完成的加载立即失效） */
+  reset() {
+    this._resolveToken++;
+    this._autoplayToken++;
+    this._waitingGesture = false;
+    this._clearAudio();
+    this.current = null;
+    this.lyric = { lines: [], raw: '', tlyric: '' };
+    this.state = 'idle';
+    this.emit('track', null);
+    this.emit('state', 'idle');
+    this.emit('lyric', this.lyric);
+    this.emit('time', { current: 0, duration: 0 });
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.metadata = null;
+        navigator.mediaSession.playbackState = 'none';
+      } catch { /* noop */ }
+    }
+  }
+
+  /** 从队列移除第 index 首；若删的是当前曲目则切到后继曲目，删空则停止 */
+  async removeFromQueue(index) {
+    const q = store.state.queue;
+    if (index < 0 || index >= q.length) return;
+    const curIdx = store.state.queueIndex;
+    const target = q[index];
+    const isCurrent = index === curIdx || (!this.current && index === 0)
+      || (this.current && target && Store.keyOf(this.current) === Store.keyOf(target));
+    const wasPlaying = !this.audio.paused || this.state === 'playing' || this.state === 'loading';
+
+    store.removeFromQueue(index);
+    const after = store.state.queue;
+    if (!after.length) {
+      store.state.queueIndex = -1;
+      store.save();
+      this.reset();
+      return;
+    }
+
+    if (isCurrent) {
+      let nextIdx = index < after.length ? index : 0;
+      store.state.queueIndex = nextIdx;
+      store.save();
+      this.emit('queueindex', nextIdx);
+      await this._load(after[nextIdx], { autoplay: wasPlaying });
+    } else {
+      this.emit('queueindex', store.state.queueIndex);
+    }
   }
 
   async resume() {
     if (!this.current) return this.toggle();
+    if (this.state === 'error' || !this.audio.getAttribute('src')) return this._load(this.current);
     this._waitingGesture = false;
     try {
       await this.audio.play();
@@ -245,6 +348,8 @@ class Player {
     let nextIndex;
     if (store.settings.shuffle) {
       nextIndex = this._randomIndex(q.length, store.state.queueIndex);
+    } else if (store.state.queueIndex < 0) {
+      nextIndex = 0; // 尚未开始播放队列时，下一首就是第一首
     } else {
       nextIndex = store.state.queueIndex + 1;
     }

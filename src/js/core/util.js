@@ -249,10 +249,13 @@ export function parsePlaylistUrl(raw) {
     return null;
   }
 
+  const safeDecode = (s) => {
+    try { return decodeURIComponent(s || ''); } catch { return s || ''; }
+  };
   const host = url.hostname.replace(/^www\./, '');
-  const p = decodeURIComponent(url.pathname || '');
+  const p = safeDecode(url.pathname || '');
   const { hashPath, get } = queriesOf(url);
-  const hp = decodeURIComponent(hashPath || '');
+  const hp = safeDecode(hashPath || '');
   const allPath = `${p} ${hp}`.trim();
   const ID = '([A-Za-z0-9\\u4e00-\\u9fa5_-]+)';   // 允许中文，避免带中文的分享链接直接解析失败
 
@@ -338,13 +341,43 @@ export function dominantColor(imgUrl) {
   });
 }
 
-/** 安全下载文本 */
+/**
+ * 保存文本文件。
+ * - APK 里优先走原生桥 saveTextFile 真正写进 Download/BMFreeMusic/，成功才返回路径，
+ *   原生写入失败会抛错，绝不弹「已导出」的假成功提示（blob: 在 WebView 里 DownloadListener 接不住）。
+ * - 浏览器里用 Blob 触发下载，并给 body 派发 download 事件以便验证。
+ * 返回 { ok: true, path?: string }；失败抛 Error。
+ */
 export function download(filename, content, mime = 'application/json') {
-  const blob = new Blob([content], { type: mime });
+  const safeName = String(filename || 'export.json').replace(/[\\/:*?"<>|]/g, '_');
+
+  const bridge = (() => {
+    try {
+      return window.BMFMAndroid && typeof window.BMFMAndroid.saveTextFile === 'function'
+        ? window.BMFMAndroid : null;
+    } catch { return null; }
+  })();
+
+  if (bridge) {
+    const raw = bridge.saveTextFile(safeName, mime || 'application/json', String(content));
+    let info;
+    try { info = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch {
+      throw new Error('保存文件时原生返回结果异常');
+    }
+    if (!info || !info.ok) {
+      throw new Error(info?.error || '保存文件失败（请检查存储权限）');
+    }
+    return { ok: true, path: info.path || safeName };
+  }
+
+  const blob = new Blob([content], { type: mime || 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = filename;
+  a.download = safeName;
+  document.body?.appendChild(a);
   a.click();
+  a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
+  return { ok: true };
 }

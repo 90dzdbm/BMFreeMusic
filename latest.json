@@ -1,8 +1,8 @@
 {
-  "version": "1.2.2",
-  "versionCode": 161,
-  "apk": "https://github.com/90dzdbm/BMFreeMusic/releases/download/v1.2.2/BMFreeMusic-1.2.2.apk",
-  "size": 634828,
-  "sha256": "f23024979425c7b8740f515a057b2258dcec34405ab5c5df18b595b67f01787e",
-  "notes": "桌面歌词不再遮挡下层应用的点击（默认完全不接收触摸）\n桌面歌词新增颜色、透明度可调，以及可拖动开关\n检查更新扩充 GitHub 代理与直连镜像列表\n修复歌单解析 list is not iterable"
+  "version": "1.4.0",
+  "versionCode": 170,
+  "apk": "https://github.com/90dzdbm/BMFreeMusic/releases/download/v1.4.0/BMFreeMusic-1.4.0.apk",
+  "size": 651140,
+  "sha256": "95dd88e5c2a0c7cca728874d5e18854261e60d26e1cb9537a02b967350103778",
+  "notes": "搜索一首歌一行、多平台来源角标；试听片段自动换源；歌单体检自动换源；新增 Hi歌曲 音源；修复 16 项问题"
 }

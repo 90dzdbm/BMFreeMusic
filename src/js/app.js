@@ -19,7 +19,6 @@ import { resolveTrack } from './api/sources.js';
 import { initUpdateCheck } from './api/update.js';
 import { verifyAccount } from './views/accounts.js';
 import { taskbar } from './ui/taskbar.js';
-import { playSplash } from './ui/splash.js';
 import { deskLyrics } from './ui/desklyrics.js';
 
 import * as discoverView from './views/discover.js';
@@ -105,10 +104,16 @@ async function route() {
 
   currentRoute = name;
 
-  // 高亮导航
-  document.querySelectorAll('.rail__item').forEach((el) => {
-    el.classList.toggle('is-active', el.dataset.nav === name);
+  // 高亮侧栏与底部标签栏（歌单子路由高亮在音乐库）
+  const navHighlight = ({ playlist: 'library', local: 'library', liked: 'library', recent: 'library' })[name] || name;
+  document.querySelectorAll('.rail__item, .tabbar__item').forEach((el) => {
+    el.classList.toggle('is-active', el.dataset.nav === navHighlight);
   });
+  const tbTitle = document.getElementById('topbarTitle');
+  if (tbTitle) tbTitle.textContent = ({
+    discover: '发现', search: '搜索', library: '音乐库', playlist: '歌单', accounts: '平台账号',
+    transfer: '歌单迁移', settings: '设置', sponsor: '赞助支持',
+  })[name] || 'BM Free Music';
 
   const root = viewRoot();
   if (cleanup) { try { cleanup(); } catch { /* noop */ } cleanup = null; }
@@ -148,10 +153,25 @@ function renderRail() {
   const rail = document.getElementById('rail');
   rail.innerHTML = NAV.map((n) => `
     <a class="rail__item" href="${n.hash}" data-nav="${n.key}" data-link title="${n.label}">
-      <span class="rail__pill"></span>
       ${icon(n.icon)}
       <span>${n.label}</span>
     </a>`).join('');
+
+  // 窄屏底部标签栏：HIG tab-bars.md 建议 3–5 个标签，避免“更多”隐藏常用目的地；
+  // 平台账号仍可通过顶栏账号按钮与侧栏进入，标签内不做重复入口。
+  const tabbar = document.getElementById('tabbar');
+  if (tabbar) {
+    const tabKeys = ['discover', 'search', 'library', 'transfer', 'settings'];
+    const shortLabel = { library: '音乐库', transfer: '迁移' };
+    tabbar.innerHTML = tabKeys.map((key) => {
+      const n = NAV.find((item) => item.key === key);
+      if (!n) return '';
+      return `<a class="tabbar__item" href="${n.hash}" data-nav="${n.key}" data-link>
+        ${icon(n.icon)}
+        <span>${shortLabel[n.key] || n.label}</span>
+      </a>`;
+    }).join('');
+  }
 }
 
 /* ==========================================================================
@@ -239,7 +259,14 @@ function initPlaybar() {
 
   /* --- 曲目变化 --- */
   player.on('track', (track) => {
-    if (!track) return;
+    if (!track) {
+      titleEl.textContent = '未在播放';
+      artistEl.textContent = '点歌曲开始播放';
+      document.title = 'BM Free Music';
+      updateLike();
+      renderQueue();
+      return;
+    }
     coverImg.src = coverOf(track);
     titleEl.textContent = track.name;
     artistEl.textContent = `${track.artist}`;
@@ -252,7 +279,7 @@ function initPlaybar() {
   player.on('state', (state) => {
     setIcon(btnPlayIcon, state === 'playing' ? 'pause' : 'play');
     cover.classList.toggle('is-playing', state === 'playing');
-    if (state === 'error') {
+    if (state === 'error' || state === 'idle') {
       cover.classList.remove('is-playing');
     }
   });
@@ -280,6 +307,10 @@ function initPlaybar() {
 
   player.on('fallback', ({ matched }) => {
     if (matched) toastInfo(`已自动换源：${SOURCES[matched.source]?.short || matched.source}`);
+  });
+
+  player.on('trial', () => {
+    toastInfo('仅有试听片段', 3600);
   });
 
   player.on('blocked', () => {
@@ -331,7 +362,8 @@ function initPlaybar() {
   btnQueue.addEventListener('click', () => toggleQueue());
   document.getElementById('queueClose').addEventListener('click', () => toggleQueue(false));
   document.getElementById('queueClear').addEventListener('click', () => {
-    player.pause();
+    // 先 reset 播放器（递增请求序号让正在解析的曲目失效、停掉并清掉 audio），再清空队列数据
+    player.reset();
     store.clearQueue();
     renderQueue();
     toast('队列已清空');
@@ -465,7 +497,8 @@ function initListInteraction() {
       const i = Number(qRow.dataset.qIndex);
       const act = e.target.closest('[data-q-act]');
       if (act?.dataset.qAct === 'remove') {
-        store.removeFromQueue(i);
+        await player.removeFromQueue(i);
+        renderQueue();
         return;
       }
       player.jumpTo(i);
@@ -553,8 +586,40 @@ async function downloadTrack(track) {
     const filename = `${safeFilename(track.name)} - ${safeFilename(track.artist)}.${ext}`;
 
     if (window.BMFMAndroid?.download) {
-      window.BMFMAndroid.download(url, filename);
-      // 记进下载索引：下次播这首就直接走本地文件
+      const bridge = window.BMFMAndroid;
+      const rawId = bridge.download(url, filename);
+      const taskId = rawId === undefined || rawId === null ? '' : String(rawId).trim();
+
+      // 新版原生桥返回 DownloadManager 任务 ID 与 getDownloadStatus：
+      // 只有确认 STATUS_SUCCESSFUL 后才计入「我下载的」。
+      if (taskId && typeof bridge.getDownloadStatus === 'function') {
+        const meta = {
+          taskId,
+          key: track.key,
+          id: track.id,
+          source: track.source,
+          name: track.name,
+          artist: track.artist,
+          album: track.album || '',
+          duration: track.duration || 0,
+          cover: track.cover || '',
+          file: filename,
+          startedAt: Date.now(),
+        };
+        const tasks = (store.settings.downloadTasks || []).filter((t) => t.taskId !== taskId);
+        tasks.push(meta);
+        store.setSettings({ downloadTasks: tasks });
+        store.flush();
+        ensureDownloadPoller();
+        toastSuccess(`「${track.name}」开始下载，完成后自动加入「我下载的」`, { duration: 3600 });
+        return;
+      }
+
+      if (rawId !== undefined && (taskId === '' || taskId === '-1')) {
+        throw new Error('系统下载任务创建失败，请检查存储/下载权限');
+      }
+
+      // 兼容没有状态查询接口的旧原生壳
       const list = (store.settings.downloads || []).filter((d) => d.key !== track.key);
       list.push({
         key: track.key,
@@ -590,6 +655,105 @@ async function downloadTrack(track) {
     toastError(`下载失败：${e.message}`);
   }
 }
+
+/* --------------------------------------------------------------------------
+   原生下载任务状态跟踪（问题 13：确认成功才计入下载，失败/取消清理记录）
+   -------------------------------------------------------------------------- */
+let _dlPollTimer = null;
+
+/** 处理一次任务状态：status = pending | running | success | failed | canceled */
+export function applyDownloadStatus(info) {
+  if (!info) return;
+  const status = typeof info === 'string' ? JSON.parse(info).status : info.status;
+  const obj = typeof info === 'string' ? JSON.parse(info) : info;
+  const id = String(obj.id ?? obj.taskId ?? '');
+  if (!id || !status) return;
+
+  const tasks = (store.settings.downloadTasks || []).slice();
+  const idx = tasks.findIndex((t) => String(t.taskId) === id);
+  if (idx < 0) return; // 已经处理过或不是本应用跟踪的任务
+  const task = tasks[idx];
+
+  if (status === 'success') {
+    const exists = (() => {
+      try {
+        return typeof window.BMFMAndroid?.downloadExists !== 'function'
+          || window.BMFMAndroid.downloadExists(task.file);
+      } catch { return true; }
+    })();
+    tasks.splice(idx, 1);
+    const restDownloads = (store.settings.downloads || []).filter((d) => d.key !== task.key);
+    if (exists) {
+      restDownloads.push({
+        key: task.key, id: task.id, source: task.source, name: task.name,
+        artist: task.artist, album: task.album, duration: task.duration,
+        cover: task.cover, file: task.file, savedAt: Date.now(),
+      });
+    }
+    store.setSettings({ downloadTasks: tasks, downloads: exists ? restDownloads.slice(-500) : restDownloads });
+    store.flush();
+    if (exists) toastSuccess(`「${task.name}」下载完成，已加入「我下载的」`);
+    else toastError(`「${task.name}」下载后未找到文件，未计入下载列表`);
+    store.emit('downloads-changed', store.settings.downloads);
+  } else if (status === 'failed' || status === 'canceled') {
+    tasks.splice(idx, 1);
+    store.setSettings({ downloadTasks: tasks });
+    store.flush();
+    toastError(`「${task.name}」${status === 'canceled' ? '下载已取消' : `下载失败${obj.reason ? `：${obj.reason}` : ''}`}`, { duration: 4000 });
+    store.emit('downloads-changed', store.settings.downloads);
+  }
+}
+
+function pollPendingDownloads() {
+  const bridge = (() => { try { return window.BMFMAndroid; } catch { return null; } })();
+  const tasks = store.settings.downloadTasks || [];
+  if (!bridge || !tasks.length) {
+    if (_dlPollTimer) { clearInterval(_dlPollTimer); _dlPollTimer = null; }
+    return;
+  }
+  if (typeof bridge.getDownloadStatus !== 'function') return;
+  for (const t of tasks) {
+    // 超过 30 分钟仍未完成的任务视为超时失败，清掉
+    if (Date.now() - (t.startedAt || 0) > 30 * 60 * 1000) {
+      applyDownloadStatus({ id: t.taskId, status: 'failed', reason: '下载超时' });
+      continue;
+    }
+    try {
+      const raw = bridge.getDownloadStatus(String(t.taskId));
+      const st = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (st) applyDownloadStatus({ ...st, id: st.id ?? t.taskId });
+    } catch { /* 查询失败下轮再试 */ }
+  }
+}
+
+function ensureDownloadPoller() {
+  if (_dlPollTimer) return;
+  _dlPollTimer = setInterval(pollPendingDownloads, 2000);
+}
+
+/** 启动时核对一次未完成的下载任务，并清理本地文件已不存在的下载索引 */
+function reconcileDownloads() {
+  const bridge = (() => { try { return window.BMFMAndroid; } catch { return null; } })();
+  if (!bridge) return;
+  try {
+    if (typeof bridge.downloadExists === 'function' && Array.isArray(store.settings.downloads)) {
+      const valid = store.settings.downloads.filter((d) => d?.file && bridge.downloadExists(d.file));
+      if (valid.length !== store.settings.downloads.length) {
+        store.setSettings({ downloads: valid });
+        store.flush();
+      }
+    }
+    if ((store.settings.downloadTasks || []).length) {
+      ensureDownloadPoller();
+      pollPendingDownloads();
+    }
+  } catch { /* noop */ }
+}
+
+// 原生 DownloadReceiver 完成/取消时回调这里
+window.__bmfmDownloadResult = (json) => {
+  try { applyDownloadStatus(json); } catch { /* noop */ }
+};
 
 function openTrackMenu(anchor, track) {
   const liked = store.isLiked(track);
@@ -1034,6 +1198,7 @@ function detectLowEnd() {
 }
 
 function boot() {
+  window.__bmfmBootAt = Date.now();
   fixAppHeight();
   detectLowEnd();
   hydrateIcons(document);   // 先把静态 HTML 里的 data-icon 换成 SVG
@@ -1050,8 +1215,8 @@ function boot() {
   initHotkeys();
   initJobs();
   taskbar.init();
-  playSplash();
   if (store.settings.deskLyrics) deskLyrics.enable();
+  reconcileDownloads();
   initBackBridge();
   initNotification();
   initGestureResume();

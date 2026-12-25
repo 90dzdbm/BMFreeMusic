@@ -78,7 +78,6 @@ async function renderOnline(root, source, id) {
           <div class="pl-head__meta">
             ${pl.creator ? `<span>${icon('person', 'icon-xs')} ${esc(pl.creator)}</span>` : ''}
             <span>${pl.trackCount || pl.tracks.length} 首</span>
-            ${pl.desc ? `<span class="truncate" style="max-width:46ch">${esc(pl.desc)}</span>` : ''}
           </div>
           <div class="pl-head__actions">
             <button class="btn btn--filled" id="playAll">${icon('play')} 播放全部</button>
@@ -109,10 +108,14 @@ async function renderOnline(root, source, id) {
   });
 
   root.querySelector('#exportJson')?.addEventListener('click', () => {
-    download(`${pl.name.replace(/[\\/:*?"<>|]/g, '_')}.json`, JSON.stringify({
-      name: pl.name, desc: pl.desc, source, id, tracks: pl.tracks,
-    }, null, 2));
-    toastSuccess('已导出歌单 JSON');
+    try {
+      const r = download(`${pl.name.replace(/[\\/:*?"<>|]/g, '_')}.json`, JSON.stringify({
+        name: pl.name, desc: pl.desc, source, id, tracks: pl.tracks,
+      }, null, 2));
+      toastSuccess(r?.path ? `已导出到 ${r.path}` : '已导出歌单 JSON');
+    } catch (e) {
+      toastError(`导出失败：${e.message}`, { duration: 4500 });
+    }
   });
 }
 
@@ -161,7 +164,7 @@ function renderLocal(root, id) {
             ${mins ? `<span>约 ${mins} 分钟</span>` : ''}
             <span>创建于 ${new Date(pl.createdAt).toLocaleDateString('zh-CN')}</span>
           </div>
-          ${pl.desc ? `<p style="color:var(--on-surface-muted);font-size:14px">${esc(pl.desc)}</p>` : ''}
+          ${pl.desc ? `<p class="pl-desc" style="color:var(--on-surface-muted);font-size:14px">${esc(pl.desc)}</p>` : ''}
           <div class="pl-head__actions">
             <button class="btn btn--filled" id="playAll">${icon('play')} 播放全部</button>
             <button class="btn btn--outline" id="checkHealth">${icon('check_circle')} 检查可用性</button>
@@ -269,8 +272,12 @@ function renderLiked(root) {
   });
 
   root.querySelector('#exportLiked')?.addEventListener('click', () => {
-    download('我喜欢的音乐.json', JSON.stringify({ name: '我喜欢的音乐', tracks: liked }, null, 2));
-    toastSuccess('已导出');
+    try {
+      const r = download('我喜欢的音乐.json', JSON.stringify({ name: '我喜欢的音乐', tracks: liked }, null, 2));
+      toastSuccess(r?.path ? `已导出到 ${r.path}` : '已导出');
+    } catch (e) {
+      toastError(`导出失败：${e.message}`, { duration: 4500 });
+    }
   });
 }
 
@@ -290,7 +297,7 @@ function startHealthCheck(root, pl) {
   toastSuccess('体检已在后台开始，顶栏可以看进度');
 
   runHealthCheck(job, pl, () => {
-    if (location.hash.startsWith('#/local/')) {
+    if (location.hash === `#/local/${pl.id}`) {
       renderLocal(root, pl.id);
     }
   }).catch((e) => job.fail(e));
@@ -299,6 +306,8 @@ function startHealthCheck(root, pl) {
 async function runHealthCheck(job, pl, onDone) {
   let good = 0;
   let bad = 0;
+  let switched = 0;
+  const replaced = new Map(); // 原曲目 key → 换源后的完整曲目
 
   await pMap(pl.tracks, async (track) => {
     if (job.canceled) return;
@@ -306,16 +315,40 @@ async function runHealthCheck(job, pl, onDone) {
     if (r.ok) {
       clearFailed(track);
       good++;
+      if (r.matched && r.matched.key !== track.key) {
+        // 原平台只给试听片段或已不可播：自动换成同曲同歌手的完整版本
+        replaced.set(track.key, {
+          ...r.matched,
+          duration: r.actualDuration || r.matched.duration || track.duration,
+          cover: r.matched.cover || track.cover,
+        });
+        switched++;
+        job.log(`↻ ${track.name} → ${SOURCES[r.via]?.short || r.via}`);
+      }
     } else {
       markFailed(track, r.reason);
       bad++;
       job.log(`✘ ${track.name} — ${r.reason}`, 'warn');
     }
-    job.step(`${good} 可播 / ${bad} 不可播`);
+    job.step(`${good} 可播 / ${bad} 不可播${switched ? ` / ${switched} 已换源` : ''}`);
   }, 3);
 
-  job.log(`检查完毕：${good} 可播，${bad} 不可播`);
-  job.finish({ total: pl.tracks.length, good, bad });
-  toast(`体检完成：${good} 可播，${bad} 不可播`);
+  // 按原顺序写回；换源后可能与歌单里另一首重复，顺手去重
+  if (switched) {
+    const seen = new Set();
+    const next = [];
+    for (const t of pl.tracks) {
+      const rep = replaced.get(t.key) || t;
+      const k = rep.key || `${rep.source}:${rep.id}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      next.push(rep);
+    }
+    store.updatePlaylist(pl.id, { tracks: next });
+  }
+
+  job.log(`检查完毕：${good} 可播，${bad} 不可播${switched ? `，${switched} 首已自动换源` : ''}`);
+  job.finish({ total: pl.tracks.length, good, bad, switched });
+  toast(`体检完成：${good} 可播，${bad} 不可播${switched ? `，已换源 ${switched} 首` : ''}`);
   try { onDone?.(); } catch { /* 页面可能已切走 */ }
 }

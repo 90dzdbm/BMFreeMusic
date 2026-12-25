@@ -16,13 +16,13 @@ export function resolvedTheme() {
 }
 
 export const ACCENTS = [
-  { key: 'blue',   name: '谷歌蓝', color: '#0b57d0' },
-  { key: 'red',    name: '樱桃红', color: '#d93025' },
-  { key: 'green',  name: '青草绿', color: '#1e8e3e' },
-  { key: 'purple', name: '暮光紫', color: '#7627bb' },
-  { key: 'orange', name: '蜜橘橙', color: '#e8710a' },
-  { key: 'teal',   name: '湖水青', color: '#007b83' },
-  { key: 'pink',   name: '樱花粉', color: '#d01884' },
+  { key: 'blue',   name: '经典蓝', color: '#0071ec' },
+  { key: 'red',    name: '系统红', color: '#d70015' },
+  { key: 'green',  name: '系统绿', color: '#1e7e34' },
+  { key: 'purple', name: '系统紫', color: '#7e34bf' },
+  { key: 'orange', name: '系统橙', color: '#c93400' },
+  { key: 'teal',   name: '青碧色', color: '#0b7285' },
+  { key: 'pink',   name: '玫瑰粉', color: '#c2245c' },
 ];
 
 /** 换主题配色 */
@@ -63,7 +63,7 @@ export function applyTheme(pref) {
     meta.setAttribute('name', 'theme-color');
     document.head.appendChild(meta);
   }
-  meta.setAttribute('content', mode === 'dark' ? '#131314' : '#f8fafd');
+  meta.setAttribute('content', mode === 'dark' ? '#000000' : '#f2f2f7');
 
   updateThemeButton(mode);
   listeners.forEach((fn) => fn(mode));
@@ -76,10 +76,9 @@ export function applyTheme(pref) {
   return mode;
 }
 
-export function toggleTheme(event) {
+export function toggleTheme() {
   const next = resolvedTheme() === 'dark' ? 'light' : 'dark';
   applyTheme(next);
-  if (event) rippleFromEvent(event);
   store.emit('theme', next);
   return next;
 }
@@ -106,21 +105,6 @@ function updateThemeButton(mode) {
     : 'M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 0 1-4.4 2.26 5.403 5.403 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z';
   path.setAttribute('d', d);
   btn.setAttribute('title', mode === 'dark' ? '切换到亮色主题' : '切换到暗色主题');
-}
-
-function rippleFromEvent(e) {
-  const target = e.currentTarget;
-  if (!target || !document.body.contains(target)) return;
-  const rect = target.getBoundingClientRect();
-  const size = Math.max(rect.width, rect.height);
-  const span = document.createElement('span');
-  span.className = 'ripple';
-  span.style.width = span.style.height = `${size}px`;
-  span.style.left = `${e.clientX - rect.left - size / 2}px`;
-  span.style.top = `${e.clientY - rect.top - size / 2}px`;
-  if (getComputedStyle(target).position === 'static') target.style.position = 'relative';
-  target.appendChild(span);
-  setTimeout(() => span.remove(), 600);
 }
 
 /** 初始化：应用一次 + 监听系统变化 */

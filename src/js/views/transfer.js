@@ -47,7 +47,6 @@ function shell(root, inner) {
       <div class="view-head">
         <div class="view-head__text">
           <h1>歌单一键迁移</h1>
-          <p>把外部歌单搬到本地，自动匹配可用音源。迁移在后台跑，你可以随时离开这个页面。</p>
         </div>
       </div>
       ${inner}
@@ -73,8 +72,9 @@ function paintStep1(root) {
         <input class="input" id="plUrl" placeholder="直接粘整段分享文案也行，会自动认出链接"
                spellcheck="false" autocomplete="off">
         <span class="field__hint">
-          支持 music.163.com、y.qq.com、kugou.com、kuwo.cn、music.migu.cn、bilibili.com；
-          带中文的分享文案、<code>#/playlist?id=</code> 这类 hash 链接、<code>平台:ID</code> 与裸 ID 都能识别。
+          支持 music.163.com、y.qq.com、kugou.com、kuwo.cn、music.migu.cn；
+          带中文的分享文案、<code>#/playlist?id=</code> 这类 hash 链接、<code>平台:ID</code> 与裸 ID 都能识别。<br>
+          B 站：<strong>仅支持数字 fid 的收藏夹</strong>，需先到「平台账号」绑定 B 站 Cookie；<strong>音频歌单（am…）与合集（ml…）暂不支持解析</strong>，反复登录也无法读取这两类。
         </span>
       </div>
 
@@ -101,9 +101,14 @@ function paintStep1(root) {
     const raw = input.value.trim();
     if (!raw) return toastError('先粘贴一个歌单链接');
     const status = body.querySelector('#parseStatus');
-    const parsed = parsePlaylistUrl(raw);
+    let parsed = null;
+    try {
+      parsed = parsePlaylistUrl(raw);
+    } catch {
+      parsed = null;
+    }
     if (!parsed || parsed.source === 'unknown') {
-      status.innerHTML = `<p style="color:var(--error)">没能从这段内容里认出受支持的歌单链接。</p>`;
+      status.innerHTML = `<p style="color:var(--error)">没能从这段内容里认出受支持的歌单链接，链接格式可能有误（如存在残缺的 % 编码），请重新复制完整的歌单链接。</p>`;
       return;
     }
     if (parsed.type === 'song') {
@@ -113,6 +118,17 @@ function paintStep1(root) {
     if (!SOURCE_IMPL[parsed.source]) {
       status.innerHTML = `<p style="color:var(--error)">暂不支持该平台的歌单解析。</p>`;
       return;
+    }
+    if (parsed.source === 'bilibili') {
+      const bid = String(parsed.id || '');
+      if (/^am/i.test(bid) || !/^\d+$/.test(bid)) {
+        status.innerHTML = `<p style="color:var(--error)">暂不支持解析 B 站的音频歌单（am…）或合集（ml…），目前仅支持数字 fid 的收藏夹链接（如 space.bilibili.com/…/favlist?fid=123）。</p>`;
+        return;
+      }
+      if (!store.getAccount('bilibili')?.cookie) {
+        status.innerHTML = `<p style="color:var(--error)">读取 B 站收藏夹需要先绑定 B 站 Cookie（即使登录网页端，未把 Cookie 填进「平台账号」也读不到）。<a href="#/accounts">前往绑定 B 站账号 →</a></p>`;
+        return;
+      }
     }
 
     status.innerHTML = `<div class="loading-block"><span class="spinner"></span> 正在读取 ${esc(SOURCES[parsed.source]?.name || parsed.source)} 歌单…</div>`;
@@ -141,11 +157,9 @@ function paintStep1(root) {
       if (!file) return;
       try {
         const data = JSON.parse(await file.text());
-        const tracks = data.tracks || data.songs || [];
-        if (!Array.isArray(tracks) || !tracks.length) throw new Error('文件里没有曲目');
-        const pl = store.createPlaylist(data.name || file.name.replace(/\.json$/i, ''));
-        store.addTracksToPlaylist(pl.id, tracks);
-        toastSuccess(`已导入 ${tracks.length} 首到「${pl.name}」`);
+        const pl = importPlaylistJsonData(data, file.name.replace(/\.json$/i, ''));
+        const skipped = pl.__skipped || 0;
+        toastSuccess(`已导入：新增 ${pl.__added} 首${skipped ? `、跳过重复 ${skipped} 首` : ''}到「${pl.name}」`);
         location.hash = `#/local/${pl.id}`;
       } catch (e) {
         toastError(`导入失败：${e.message}`);
@@ -153,6 +167,25 @@ function paintStep1(root) {
     };
     fileInput.click();
   });
+}
+
+/**
+ * 把 { name, tracks } 这类单歌单 JSON 导入为本地歌单（按 key 去重）。
+ * 返回创建的歌单对象（带 __added / __skipped 属性）。
+ */
+export function importPlaylistJsonData(data, fallbackName = '导入的歌单') {
+  if (!data || typeof data !== 'object') throw new Error('文件内容不是有效的 JSON 对象');
+  const tracks = Array.isArray(data) ? data : (data.tracks || data.songs || []);
+  if (!Array.isArray(tracks) || !tracks.length) throw new Error('文件里没有曲目（需要 tracks 数组）');
+  const valid = tracks.filter((t) => t && typeof t === 'object' && (t.name || t.id || t.key));
+  if (!valid.length) throw new Error('文件里的曲目格式无效');
+  const name = (data.name && String(data.name).trim()) || fallbackName || '导入的歌单';
+  const pl = store.createPlaylist(name);
+  const added = store.addTracksToPlaylist(pl.id, valid);
+  const skipped = valid.length - added;
+  pl.__added = added;
+  pl.__skipped = skipped;
+  return pl;
 }
 
 /* ==========================================================================

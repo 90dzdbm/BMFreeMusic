@@ -4,7 +4,12 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.DownloadManager;
 import android.app.Dialog;
+import android.content.BroadcastReceiver;
+import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
@@ -12,6 +17,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -20,6 +26,7 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -34,8 +41,10 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.Charset;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -50,6 +59,9 @@ public class MainActivity extends Activity {
 
     private WebView web;
     private LocalServer server;
+    private BroadcastReceiver downloadReceiver;
+    private ValueCallback<Uri[]> filePathCallback;
+    private static final int FILE_CHOOSER_REQUEST = 4202;
     private long lastBackPressed = 0;
     private volatile boolean canGoBack = false;
 
@@ -134,7 +146,43 @@ public class MainActivity extends Activity {
                     "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
                     "(KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36");
 
-            web.setWebChromeClient(new WebChromeClient());
+            // 支持 <input type="file">（导入备份/歌单 JSON、开屏媒体等）
+            web.setWebChromeClient(new WebChromeClient() {
+                @Override
+                public boolean onShowFileChooser(WebView webView,
+                                                 ValueCallback<Uri[]> callback,
+                                                 FileChooserParams fileChooserParams) {
+                    // 旧请求若还没结果，先回 null 释放，避免 WebView 卡死
+                    if (filePathCallback != null) {
+                        filePathCallback.onReceiveValue(null);
+                    }
+                    filePathCallback = callback;
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                        intent.addCategory(Intent.CATEGORY_OPENABLE);
+                        String[] accepts = fileChooserParams != null
+                                ? fileChooserParams.getAcceptTypes() : null;
+                        String first = (accepts != null && accepts.length > 0 && accepts[0] != null)
+                                ? accepts[0].trim() : "*/*";
+                        // json 类型在不少系统选择器里匹配不到文件，放宽为 */*
+                        if (first.isEmpty() || "*/*".equals(first) || first.contains("json")) {
+                            intent.setType("*/*");
+                        } else {
+                            intent.setType(first);
+                        }
+                        if (fileChooserParams != null
+                                && fileChooserParams.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                        }
+                        startActivityForResult(Intent.createChooser(intent, "选择文件"), FILE_CHOOSER_REQUEST);
+                    } catch (Exception e) {
+                        filePathCallback = null;
+                        callback.onReceiveValue(null);
+                        Toast.makeText(MainActivity.this, "无法打开文件选择器", Toast.LENGTH_SHORT).show();
+                    }
+                    return true;
+                }
+            });
             web.setWebViewClient(new WebViewClient() {
                 @Override
                 public boolean shouldOverrideUrlLoading(WebView view, String url) {
@@ -157,6 +205,7 @@ public class MainActivity extends Activity {
             }, 1500);
 
             setupPlaybackService();
+            registerDownloadReceiver();
             requestNotifyPermission();
         } catch (Exception e) {
             Toast.makeText(this, "启动失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
@@ -389,35 +438,131 @@ public class MainActivity extends Activity {
             });
         }
 
-        /** 交给系统 DownloadManager 下载到 Music 目录 */
+        /**
+         * 交给系统 DownloadManager 下载到 Music 目录。
+         * 返回 DownloadManager 任务 ID 字符串（失败返回 ""），前端据此查询真实下载状态，
+         * 不再入队即算作「已下载」。
+         */
         @JavascriptInterface
-        public void download(final String url, final String filename) {
-            if (url == null || url.isEmpty()) return;
-            runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
+        public String download(final String url, final String filename) {
+            if (url == null || url.isEmpty()) return "";
+            try {
+                DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                if (dm == null) return "";
+                String safeName = safeFileName(filename);
+                DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                req.setTitle(safeName);
+                req.setDescription("BM Free Music");
+                req.setMimeType("audio/mpeg");
+                req.setNotificationVisibility(
+                        DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                req.setDestinationInExternalPublicDir(
+                        Environment.DIRECTORY_MUSIC, safeName);
+                req.allowScanningByMediaScanner();
+                long id = dm.enqueue(req);
+                return String.valueOf(id);
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        /** 查询下载任务真实状态：{id, status: pending|running|success|failed|canceled, reason} */
+        @JavascriptInterface
+        public String getDownloadStatus(String idStr) {
+            return queryDownloadStatusJson(idStr);
+        }
+
+        /** 取消某个下载任务（前端可调用；取消后状态会变 canceled） */
+        @JavascriptInterface
+        public boolean cancelDownload(String idStr) {
+            try {
+                DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                if (dm == null) return false;
+                int n = dm.remove(Long.parseLong(idStr));
+                return n > 0;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        /** 检查 Music 目录下对应文件是否真的已存在（非 0 字节） */
+        @JavascriptInterface
+        public boolean downloadExists(String filename) {
+            try {
+                File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC);
+                File f = new File(dir, safeFileName(filename));
+                return f.exists() && f.isFile() && f.length() > 0;
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+
+        /** 把文本（备份 JSON / 歌单 JSON 等）真正保存到 下载/BMFreeMusic/ 下 */
+        @JavascriptInterface
+        public String saveTextFile(String filename, String mime, String content) {
+            String safe = safeFileName(filename);
+            String text = content == null ? "" : content;
+            byte[] bytes = text.getBytes(Charset.forName("UTF-8"));
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    // 先清理同名旧文件，避免 MediaStore 自动改名成 "xxx (1).json"
+                    deleteDownloadEntries(safe);
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, safe);
+                    values.put(MediaStore.Downloads.MIME_TYPE,
+                            mime != null && !mime.isEmpty() ? mime : "application/json");
+                    values.put(MediaStore.Downloads.RELATIVE_PATH,
+                            Environment.DIRECTORY_DOWNLOADS + File.separator + "BMFreeMusic");
+                    values.put(MediaStore.Downloads.IS_PENDING, 1);
+                    Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (uri == null) throw new Exception("MediaStore 创建文件失败");
                     try {
-                        DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-                        if (dm == null) {
-                            Toast.makeText(MainActivity.this, "下载服务不可用", Toast.LENGTH_SHORT).show();
-                            return;
-                        }
-                        DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
-                        req.setTitle(filename);
-                        req.setDescription("BM Free Music");
-                        req.setMimeType("audio/mpeg");
-                        req.setNotificationVisibility(
-                                DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                        req.setDestinationInExternalPublicDir(
-                                Environment.DIRECTORY_MUSIC, filename);
-                        req.allowScanningByMediaScanner();
-                        dm.enqueue(req);
-                    } catch (Exception e) {
-                        Toast.makeText(MainActivity.this,
-                                "下载失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                        OutputStream os = getContentResolver().openOutputStream(uri);
+                        if (os == null) throw new Exception("无法打开输出流");
+                        os.write(bytes);
+                        os.flush();
+                        os.close();
+                    } catch (Exception ex) {
+                        try { getContentResolver().delete(uri, null, null); } catch (Exception ignored) { }
+                        throw ex;
                     }
+                    values.clear();
+                    values.put(MediaStore.Downloads.IS_PENDING, 0);
+                    getContentResolver().update(uri, values, null, null);
+                    return "{\"ok\":true,\"path\":" + JSONObject.quote("Download/BMFreeMusic/" + safe) + "}";
+                } else {
+                    File dir = new File(Environment.getExternalStoragePublicDirectory(
+                            Environment.DIRECTORY_DOWNLOADS), "BMFreeMusic");
+                    if (!dir.exists() && !dir.mkdirs()) throw new Exception("无法创建下载目录");
+                    File f = new File(dir, safe);
+                    FileOutputStream fos = new FileOutputStream(f);
+                    try {
+                        fos.write(bytes);
+                        fos.flush();
+                    } finally {
+                        fos.close();
+                    }
+                    return "{\"ok\":true,\"path\":" + JSONObject.quote(f.getAbsolutePath()) + "}";
                 }
-            });
+            } catch (Exception e) {
+                // 公共 Download 目录不可写时，退回应用可用的 BMFreeMusic 目录（仍是真实落盘）
+                try {
+                    File dir = new File(configStore().mediaDir(), "exports");
+                    if (!dir.exists()) dir.mkdirs();
+                    File f = new File(dir, safe);
+                    FileOutputStream fos = new FileOutputStream(f);
+                    try {
+                        fos.write(bytes);
+                        fos.flush();
+                    } finally {
+                        fos.close();
+                    }
+                    return "{\"ok\":true,\"path\":" + JSONObject.quote(f.getAbsolutePath()) + "}";
+                } catch (Exception ex) {
+                    String msg = e.getMessage() != null ? e.getMessage() : String.valueOf(ex.getMessage());
+                    return "{\"ok\":false,\"error\":" + JSONObject.quote(msg) + "}";
+                }
+            }
         }
 
         /**
@@ -511,6 +656,129 @@ public class MainActivity extends Activity {
     private ConfigStore configStore() {
         if (configStore == null) configStore = new ConfigStore(this);
         return configStore;
+    }
+
+    private static String safeFileName(String name) {
+        String s = (name == null ? "" : name).replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_").trim();
+        return s.isEmpty() ? "audio.mp3" : s;
+    }
+
+    /** 查询并整理 DownloadManager 状态为前端认识的 JSON */
+    private String queryDownloadStatusJson(String idStr) {
+        JSONObject o = new JSONObject();
+        try {
+            long id = Long.parseLong(idStr);
+            o.put("id", String.valueOf(id));
+            DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+            if (dm == null) {
+                o.put("status", "failed");
+                o.put("reason", "下载服务不可用");
+                return o.toString();
+            }
+            Cursor c = dm.query(new DownloadManager.Query().setFilterById(id));
+            if (c == null || c.getCount() == 0) {
+                if (c != null) c.close();
+                // 记录被移除 = 用户在下载管理器取消或删除了任务
+                o.put("status", "canceled");
+                o.put("reason", "任务已取消或移除");
+                return o.toString();
+            }
+            c.moveToFirst();
+            int status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+            int reason = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON));
+            c.close();
+            String mapped;
+            switch (status) {
+                case DownloadManager.STATUS_SUCCESSFUL:
+                    mapped = "success";
+                    break;
+                case DownloadManager.STATUS_FAILED:
+                    mapped = "failed";
+                    break;
+                case DownloadManager.STATUS_PENDING:
+                    mapped = "pending";
+                    break;
+                default:
+                    mapped = "running"; // STATUS_RUNNING / STATUS_PAUSED 继续等待
+                    break;
+            }
+            o.put("status", mapped);
+            if ("failed".equals(mapped)) {
+                o.put("reason", "系统下载错误码 " + reason);
+            }
+        } catch (Exception e) {
+            try {
+                o.put("status", "pending"); // 临时查询异常不要误杀任务
+            } catch (Exception ignored) { }
+        }
+        return o.toString();
+    }
+
+    private void deleteDownloadEntries(String displayName) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;
+        try {
+            String rel = Environment.DIRECTORY_DOWNLOADS + File.separator + "BMFreeMusic";
+            getContentResolver().delete(MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    MediaStore.Downloads.DISPLAY_NAME + "=? AND " + MediaStore.Downloads.RELATIVE_PATH + "=?",
+                    new String[]{ displayName, rel + File.separator });
+        } catch (Throwable ignored) { }
+    }
+
+    private void registerDownloadReceiver() {
+        try {
+            downloadReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null
+                            || !DownloadManager.ACTION_DOWNLOAD_COMPLETE.equals(intent.getAction())) return;
+                    long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L);
+                    if (id < 0) return;
+                    final String json = queryDownloadStatusJson(String.valueOf(id));
+                    if (web == null) return;
+                    web.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                if (web == null) return;
+                                web.evaluateJavascript(
+                                        "window.__bmfmDownloadResult&&window.__bmfmDownloadResult("
+                                                + JSONObject.quote(json) + ")", null);
+                            } catch (Exception ignored) { }
+                        }
+                    });
+                }
+            };
+            IntentFilter filter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(downloadReceiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(downloadReceiver, filter);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == FILE_CHOOSER_REQUEST) {
+            ValueCallback<Uri[]> cb = filePathCallback;
+            filePathCallback = null;
+            if (cb == null) return;
+            // 取消选择时 results 为 null，回调 null 让网页端的文件选择框关闭
+            Uri[] results = null;
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                android.content.ClipData clip = data.getClipData();
+                if (clip != null && clip.getItemCount() > 0) {
+                    results = new Uri[clip.getItemCount()];
+                    for (int i = 0; i < clip.getItemCount(); i++) {
+                        results[i] = clip.getItemAt(i).getUri();
+                    }
+                } else if (data.getData() != null) {
+                    results = new Uri[]{ data.getData() };
+                }
+            }
+            cb.onReceiveValue(results);
+        }
     }
 
     private android.content.SharedPreferences prefs() {
@@ -788,6 +1056,14 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (filePathCallback != null) {
+            try { filePathCallback.onReceiveValue(null); } catch (Exception ignored) { }
+            filePathCallback = null;
+        }
+        if (downloadReceiver != null) {
+            try { unregisterReceiver(downloadReceiver); } catch (Exception ignored) { }
+            downloadReceiver = null;
+        }
         LyricsService.stop(this);
         if (server != null) server.stop();
         if (web != null) {

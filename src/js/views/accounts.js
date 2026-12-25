@@ -196,7 +196,7 @@ function platformCard(key, acc, native) {
       <p class="platform-card__desc">${esc(GUIDE[key]?.hint || '')}</p>
       <div class="platform-card__foot">
         ${native
-          ? `<button class="btn btn--filled btn--sm" data-weblogin="${key}">
+          ? `<button class="btn btn--tonal btn--sm" data-weblogin="${key}">
                ${icon('link', 'icon-sm')} 网页登录
              </button>`
           : ''}
