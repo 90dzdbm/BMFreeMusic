@@ -1,8 +1,8 @@
 {
-    "version":  "1.5.0",
-    "versionCode":  180,
-    "apk":  "https://github.com/90dzdbm/BMFreeMusic/releases/download/v1.5.0/BMFreeMusic-1.5.0.apk",
+    "version":  "2.0.0",
+    "versionCode":  200,
+    "apk":  "https://github.com/90dzdbm/BMFreeMusic/releases/download/v2.0.0/BMFreeMusic-2.0.0.apk",
     "size":  655312,
-    "sha256":  "239f996c07c9edb745efb7223c15e4d99aea8899b2db6f6c4f00842a8db26bba",
-    "notes":  "歌词页可拖动歌词到屏幕中央后点右侧按钮跳转；外语歌词自动翻译为中文（Bing）；胶囊开关跟随主题色；动效更顺滑；进度条跳转后歌词重新居中"
+    "sha256":  "168b00262704f218dda6740e871d4ca35dbb2c02a7f9b872d0558b2b718b86b4",
+    "notes":  "这是一次重大更新：继 v1.2.2 之后的首个正式版本。界面整体重做（Apple HIG 风格）；同一首歌的十个音源结果合并为一行；试听片段自动换源；新增 Hi 歌曲音源；外语歌词自动翻译（Bing）；歌词拖到屏幕中央点击跳转；动效更顺滑；并修复 v1.2.2 问题清单中的 16 项问题。"
 }

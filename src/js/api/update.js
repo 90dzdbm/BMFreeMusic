@@ -43,8 +43,8 @@ const PROXIES = [
   'https://gh-proxy.com/',
 ];
 
-const CURRENT_CODE = 180;
-const CURRENT_NAME = '1.5.0';
+const CURRENT_CODE = 200;
+const CURRENT_NAME = '2.0.0';
 
 /* ------------------------------------------------------------------ */
 
