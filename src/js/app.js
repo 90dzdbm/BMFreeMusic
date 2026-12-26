@@ -20,7 +20,7 @@ import { initUpdateCheck } from './api/update.js';
 import { verifyAccount } from './views/accounts.js';
 import { taskbar } from './ui/taskbar.js';
 import { deskLyrics } from './ui/desklyrics.js';
-import { failInfo, onPlayfailChange } from './core/playfail.js';
+import { isHideable, onPlayfailChange } from './core/playfail.js';
 
 import * as discoverView from './views/discover.js';
 import * as searchView from './views/search.js';
@@ -422,18 +422,21 @@ function initPlaybar() {
 /* ==========================================================================
    曲目「无法播放」标记的即时更新
    ========================================================================== */
-export function updateTrackBadge(track, failed, reason = '') {
+export function updateTrackBadge(track, failed, reason = '', soft = false) {
   if (!track?.key) return;
   const selector = `.track[data-key="${(window.CSS && CSS.escape) ? CSS.escape(track.key) : track.key.replace(/"/g, '\\"')}"]`;
   document.querySelectorAll(selector).forEach((row) => {
     row.classList.toggle('is-unplayable', !!failed);
-    row.classList.toggle('is-filtered-out', !!failed && !!store.settings.hideUnplayable);
+    row.classList.toggle('is-filtered-out', !!failed && isHideable(track) && !!store.settings.hideUnplayable);
     const title = row.querySelector('.track__title');
     if (!title) return;
 
     let warn = title.querySelector('.track__warn');
     if (failed) {
-      const label = reason.startsWith('预检') ? '预检未通过' : '无法播放';
+      // 不确定的失败不写「无法播放」，免得和确定播不了的混在一起
+      const label = soft
+        ? '可能播不了'
+        : (reason.startsWith('预检') ? '预检未通过' : '无法播放');
       if (!warn) {
         warn = document.createElement('span');
         warn.className = 'track__warn';
@@ -451,8 +454,7 @@ export function updateTrackBadge(track, failed, reason = '') {
 export function applyHideFilter() {
   const hide = !!store.settings.hideUnplayable;
   document.querySelectorAll('.track[data-key]').forEach((row) => {
-    const f = failInfo({ key: row.dataset.key });
-    row.classList.toggle('is-filtered-out', hide && !!f);
+    row.classList.toggle('is-filtered-out', hide && isHideable({ key: row.dataset.key }));
   });
 }
 
@@ -1244,8 +1246,8 @@ function boot() {
 
   // 预检/播放失败标记的实时联动：更新徽标并广播给搜索页刷新统计
   let hideScheduled = false;
-  onPlayfailChange((track, failedNow, reason) => {
-    if (track) updateTrackBadge(track, failedNow, reason);
+  onPlayfailChange((track, failedNow, reason, meta) => {
+    if (track) updateTrackBadge(track, failedNow, reason, !!meta?.soft);
     document.dispatchEvent(new CustomEvent('bmfm-playfail', { detail: { track, failed: failedNow, reason } }));
     if (store.settings.hideUnplayable && !hideScheduled) {
       hideScheduled = true;

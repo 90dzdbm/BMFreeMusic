@@ -29,6 +29,13 @@ function withTimeout(promise, ms, msg) {
   ]).finally(() => clearTimeout(t));
 }
 
+/** 这类错误说明「没验出来」而不是「确定播不了」：超时、断网、被拦、还没轮完 */
+const UNCERTAIN_RE = /超时|timeout|网络|network|failed to fetch|abort|中断|关闭/i;
+
+function isUncertainReason(msg) {
+  return UNCERTAIN_RE.test(String(msg || ''));
+}
+
 function applyToBadge(track, r) {
   if (r.ok) {
     clearFailed(track);
@@ -40,7 +47,7 @@ function applyToBadge(track, r) {
     }
   } else {
     if (track.extra) delete track.extra.preResolved;
-    markFailed(track, r.reason || '预检未通过');
+    markFailed(track, r.reason || '预检未通过', { soft: !!r.soft });
   }
 }
 
@@ -68,6 +75,8 @@ export async function precheckTrack(track, { force = false } = {}) {
   const q = store.settings.quality || 'standard';
   const impl = SOURCE_IMPL[track.source];
   let reason = '预检未找到可播放地址';
+  // 不确定（超时 / 洛雪链路没轮完 / 网络异常）→ 只标记不隐藏，避免把洛雪能播的歌藏掉
+  let soft = false;
 
   if (impl?.resolve) {
     try {
@@ -86,6 +95,7 @@ export async function precheckTrack(track, { force = false } = {}) {
       reason = r.reason;
     } catch (e) {
       reason = `预检：${e?.message || '原源解析失败'}`;
+      soft = isUncertainReason(e?.message);
     }
   }
 
@@ -95,7 +105,9 @@ export async function precheckTrack(track, { force = false } = {}) {
     try {
       const lx = await withTimeout(
         resolveByAnyEnabledLx(track, lxIds, { quality: q }),
-        13000,
+        // 洛雪链路自己带 22 秒总预算（多条源串行尝试），这里必须给足，
+        // 否则窗口比链路预算还短，链没跑完就被判成「播不了」。
+        24000,
         '洛雪链路预检超时',
       );
       if (lx?.url) {
@@ -114,10 +126,12 @@ export async function precheckTrack(track, { force = false } = {}) {
       reason = reason && reason.startsWith('预检：')
         ? reason
         : `预检：洛雪备用链路也不可用（${e?.message || '超时'}）`;
+      // 洛雪链路报错/超时一律算不确定：它可能只是没轮完
+      soft = true;
     }
   }
 
-  const out = { ok: false, reason, at: Date.now() };
+  const out = { ok: false, reason, at: Date.now(), soft };
   cache.set(track.key, out);
   applyToBadge(track, out);
   return out;

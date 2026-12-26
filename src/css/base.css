@@ -19,7 +19,8 @@ html {
   height: 100%;
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
-  touch-action: manipulation;
+  /* pan-x pan-y 不含 pinch-zoom：页面内双指捏合不再缩放，避免整屏 UI 被放大成网页 */
+  touch-action: pan-x pan-y;
 }
 
 body {

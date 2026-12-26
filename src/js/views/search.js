@@ -14,7 +14,7 @@ import { icon } from '../ui/icons.js';
 import { toast } from '../ui/toast.js';
 import { precheckTrack } from '../core/precheck.js';
 import { backfillCovers } from '../core/coverfill.js';
-import { failInfo } from '../core/playfail.js';
+import { failInfo, isHideable } from '../core/playfail.js';
 import { LX_SOURCES, getEnabledLxIds } from '../api/lx.js';
 
 /** 18 个洛雪源在行内角标里的短名 */
@@ -147,7 +147,7 @@ export async function render(root, params) {
 
   function currentFailedCount() {
     let n = 0;
-    for (const g of groups) if (failInfo(g.primary)) n++;
+    for (const g of groups) if (isHideable(g.primary)) n++;
     return n;
   }
 
@@ -543,8 +543,7 @@ export async function render(root, params) {
     const next = !store.settings.hideUnplayable;
     store.setSettings({ hideUnplayable: next });
     body.querySelectorAll('.track[data-key]').forEach((row) => {
-      const f = failInfo({ key: row.dataset.key });
-      row.classList.toggle('is-filtered-out', next && !!f);
+      row.classList.toggle('is-filtered-out', next && isHideable({ key: row.dataset.key }));
     });
     toast(next ? '已开启：隐藏无法播放的歌曲' : '已关闭：显示全部歌曲（失败的会带标记）');
     refreshMeta();

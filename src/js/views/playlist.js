@@ -5,7 +5,7 @@
 import { store, SOURCES } from '../core/store.js';
 import { getPlaylist } from '../api/sources.js';
 import { imgUrl } from '../api/gateway.js';
-import { isFailed, failInfo } from '../core/playfail.js';
+import { failInfo, isHideable } from '../core/playfail.js';
 import { precheckBatch } from '../core/precheck.js';
 import {
   tracklistHTML, skeletonTracks, emptyState, coverOf, placeholderCover,
@@ -94,7 +94,7 @@ async function renderOnline(root, source, id) {
 
   root.querySelector('#playAll')?.addEventListener('click', () => {
     if (!pl.tracks.length) return toast('这个歌单是空的');
-    const list = store.settings.hideUnplayable ? pl.tracks.filter((t) => !isFailed(t)) : pl.tracks;
+    const list = store.settings.hideUnplayable ? pl.tracks.filter((t) => !isHideable(t)) : pl.tracks;
     player.playList(list.length ? list : pl.tracks, 0);
   });
 
@@ -104,7 +104,7 @@ async function renderOnline(root, source, id) {
     const btn = e.currentTarget;
     btn.className = `btn ${next ? 'btn--tonal' : 'btn--outline'}`;
     document.querySelectorAll('.track[data-key]').forEach((row) => {
-      row.classList.toggle('is-filtered-out', next && isFailed({ key: row.dataset.key }));
+      row.classList.toggle('is-filtered-out', next && isHideable({ key: row.dataset.key }));
     });
     toast(next ? '已开启：隐藏无法播放的歌曲' : '已关闭：显示全部歌曲');
   });
@@ -203,7 +203,8 @@ function renderLocal(root, id) {
   const cover = pl.cover ? coverOf({ cover: pl.cover }) : placeholderCover();
   const totalMs = pl.tracks.reduce((a, t) => a + (t.duration || 0), 0);
   const mins = Math.round(totalMs / 60000);
-  const unplayable = pl.tracks.filter((t) => isFailed(t)).length;
+  // 只统计「确认播不了」的；不确定的（洛雪链路没跑完/超时）不算，避免误报误删
+  const unplayable = pl.tracks.filter((t) => isHideable(t)).length;
 
   root.innerHTML = `
     <div class="view">
@@ -231,7 +232,7 @@ function renderLocal(root, id) {
 
       ${unplayable ? `
         <div class="health-banner">
-          <span>${icon('error', 'icon-sm')} 有 ${unplayable} 首标记为不可播放</span>
+          <span>${icon('error', 'icon-sm')} 有 ${unplayable} 首确认不可播放</span>
           <button class="btn btn--text btn--sm" id="purgeBad">一键移除</button>
         </div>` : ''}
 
@@ -275,14 +276,14 @@ function renderLocal(root, id) {
 
   root.querySelector('#purgeBad')?.addEventListener('click', async () => {
     const ok = await confirmDialog({
-      title: `移除 ${unplayable} 首不可播放的曲目？`,
+      title: `移除 ${unplayable} 首确认不可播放的曲目？`,
       desc: '只是从这个歌单里去掉，不影响你的喜欢列表和其它歌单。',
       okLabel: '移除',
       danger: true,
     });
     if (!ok) return;
     const before = pl.tracks.length;
-    pl.tracks = pl.tracks.filter((t) => !isFailed(t));
+    pl.tracks = pl.tracks.filter((t) => !isHideable(t));
     store.save();
     toastSuccess(`已移除 ${before - pl.tracks.length} 首`);
     renderLocal(root, id);
@@ -371,13 +372,15 @@ function syncPlaylistBadges(root, tracks) {
       const f = failInfo(t);
       const failed = !!f;
       row.classList.toggle('is-unplayable', failed);
-      row.classList.toggle('is-filtered-out', failed && !!store.settings.hideUnplayable);
+      row.classList.toggle('is-filtered-out', isHideable(t) && !!store.settings.hideUnplayable);
       const title = row.querySelector('.track__title');
       if (!title) return;
       let warn = title.querySelector('.track__warn');
       if (failed) {
         const reason = f.reason || '';
-        const label = reason.startsWith('预检') ? '预检未通过' : '无法播放';
+        const label = f.soft
+          ? '可能播不了'
+          : (reason.startsWith('预检') ? '预检未通过' : '无法播放');
         if (!warn) {
           warn = document.createElement('span');
           warn.className = 'track__warn';

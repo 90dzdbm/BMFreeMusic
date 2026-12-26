@@ -6,7 +6,7 @@ import { icon } from './icons.js';
 import { esc, fmtDuration } from '../core/util.js';
 import { store, SOURCES } from '../core/store.js';
 import { imgUrl } from '../api/gateway.js';
-import { failInfo } from '../core/playfail.js';
+import { failInfo, isHideable } from '../core/playfail.js';
 
 /* --------------------------------------------------------------------------
    列表注册表：把渲染出的曲目数组按 listId 存放，供事件委托取用
@@ -65,9 +65,11 @@ export function trackRowHTML(track, {
 } = {}) {
   const src = SOURCES[track.source] || { short: track.source };
   const fail = failInfo(track);
+  // 只有「确定播不了」的才跟着隐藏开关一起收起；不确定的失败照常显示
+  const hideable = !!fail && isHideable(track);
 
   return `
-  <div class="track ${active ? 'is-current' : ''} ${fail ? 'is-unplayable' : ''} ${fail && store.settings.hideUnplayable ? 'is-filtered-out' : ''}"
+  <div class="track ${active ? 'is-current' : ''} ${fail ? 'is-unplayable' : ''} ${hideable && store.settings.hideUnplayable ? 'is-filtered-out' : ''}"
        data-index="${index}" data-list="${esc(listId)}" data-key="${esc(track.key)}"
        style="--i:${Math.min(index, 12)}" role="row" tabindex="0">
     <div class="track__index">

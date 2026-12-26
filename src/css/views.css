@@ -607,14 +607,14 @@
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
   align-items: center;
   gap: clamp(var(--sp-6), 5vw, var(--sp-12));
   padding: var(--sp-4) 0;
 }
 .np-art {
   justify-self: center;
-  width: min(100%, 380px);
+  width: min(100%, 460px);
   aspect-ratio: 1;
   border-radius: 18px;
   overflow: hidden;
@@ -666,6 +666,8 @@
 
 /* 展开歌词：把滚动容器约束在剩余高度内，首尾垫片让任意一行都能滚到正中 */
 .nowplaying.is-lyrics-open .nowplaying__body { grid-template-rows: minmax(0, 1fr); }
+/* 展开歌词时封面跟着放大，而不是被歌词挤小 */
+.nowplaying.is-lyrics-open .np-art { width: min(100%, 520px); }
 .nowplaying.is-lyrics-open .np-info { height: 100%; min-height: 0; align-self: stretch; }
 .nowplaying.is-lyrics-open .np-lyrics {
   flex: 1 1 auto;
@@ -742,14 +744,35 @@
     padding: var(--sp-2) 0;
     align-content: center;
   }
-  .np-art { width: min(56vw, 270px); }
+  .np-art { width: min(66vw, 320px); }
   .np-info { width: 100%; text-align: center; }
   .np-title { font-size: 24px; }
   .np-artist { font-size: 16px; }
   .np-lyrics { max-height: 150px; text-align: center; margin-top: var(--sp-3); }
-  .nowplaying.is-lyrics-open .nowplaying__body { grid-template-rows: minmax(0, 1fr); }
-  .nowplaying.is-lyrics-open .np-art { display: none; }
-  .nowplaying.is-lyrics-open .np-lyrics { max-height: 42vh; }
+  /* 展开歌词时仍保留一张缩小但不消失的封面，歌词占剩下的高度 */
+  .nowplaying.is-lyrics-open .nowplaying__body {
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: var(--sp-2);
+    /* 上面那条 align-content:center 会把 1fr 行压成内容高度，歌词就只占一小块；
+       展开歌词时改成拉伸，让歌词吃掉剩下的整段高度。 */
+    align-content: stretch;
+  }
+  .nowplaying.is-lyrics-open .np-art { width: min(46vw, 200px); }
+  .nowplaying.is-lyrics-open .np-info {
+    height: 100%;
+    min-height: 0;
+    align-self: stretch;
+    display: flex;
+    flex-direction: column;
+  }
+  .nowplaying.is-lyrics-open .np-title { font-size: 18px; }
+  .nowplaying.is-lyrics-open .np-artist { display: none; }
+  .nowplaying.is-lyrics-open .np-lyrics {
+    max-height: none;
+    flex: 1 1 auto;
+    min-height: 0;
+    margin-top: var(--sp-2);
+  }
 }
 
 /* ---------- 桌面歌词（网页降级浮层） ---------- */
