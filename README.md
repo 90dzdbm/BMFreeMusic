@@ -1,6 +1,6 @@
 # BM Free Music
 
-> v2.2.0 · 多平台聚合网络音乐播放器 · Apple HIG 风格 · 亮暗双主题 · 安卓应用
+> v2.2.1 · 多平台聚合网络音乐播放器 · Apple HIG 风格 · 亮暗双主题 · 安卓应用
 
 一次搜索同时查询十个来源的曲库（另有 18 条洛雪解析链路参与播放兜底），主音源放不了的会员曲目自动换源：洛雪音源池 → 第三方聚合站 → 按「音源优先级」跨平台换源（含酷我车机完整音源兜底）。支持搜索后自动预检、隐藏无法播放、封面自动补全。装好即用，不需要电脑配合。
 
@@ -18,11 +18,16 @@
 
 ## 安装
 
-`Releases/BMFreeMusic-2.2.0.apk` — 包名 `com.bmfreemusic.app`，Android 6.0+（minSdk 23 / targetSdk 34），versionCode 220。
+`Releases/BMFreeMusic-2.2.1.apk` — 包名 `com.bmfreemusic.app`，Android 6.0+（minSdk 23 / targetSdk 34），versionCode 221。
 
 传到手机点击安装，允许「安装未知来源应用」。覆盖旧版本需要用同一个签名密钥（`android/bmfm.keystore`，别删）。
 
-也可以从 GitHub Releases 下载：<https://github.com/90dzdbm/BMFreeMusic/releases/tag/v2.2.0>
+也可以从 GitHub Releases 下载：<https://github.com/90dzdbm/BMFreeMusic/releases/tag/v2.2.1>
+
+## v2.2.1 更新
+
+- **行内音源只排一列**：每首歌后面的音源标签改为单行排列，不再换行占掉两三层高度；放不下时该行可横向滑动，滚动条隐藏。
+- **洛雪链路折叠成一颗按钮**：原来「洛雪 / 星海 / 杰翔 / 星澜」逐条铺开，现在收成一颗带数量的「洛雪音源」按钮，点开才列出各条链路（第一项是「自动选择（按你的排序）」），选一条即用该链路播放。
 
 ## v2.2.0 更新
 

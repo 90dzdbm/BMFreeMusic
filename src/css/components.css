@@ -445,12 +445,17 @@
 /* 搜索页「一首歌一行」：第三栏列出所有可用音源，点角标即用该平台播放 */
 .track__sources {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 4px;
-  overflow: visible;
+  overflow-x: auto;
+  overflow-y: hidden;
   white-space: normal;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
+.track__sources::-webkit-scrollbar { display: none; }
+.track__sources > * { flex: 0 0 auto; }
 .src-chip {
   display: inline-flex;
   align-items: center;
@@ -512,6 +517,17 @@
 }
 .src-chip--lx.is-playing-lx {
   outline: 1.5px solid #7c4dff;
+}
+.src-chip__count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: var(--r-full);
+  background: color-mix(in srgb, #7c4dff 18%, transparent);
+  font: 600 10px/1 var(--font-sans);
 }
 [data-theme="dark"] .src-chip--lx,
 [data-theme="dark"] .src-chip[data-src="lx"] {

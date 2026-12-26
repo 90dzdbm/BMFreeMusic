@@ -6,7 +6,7 @@
 
 import { store, SOURCES } from '../core/store.js';
 import { searchAll, findBilibiliAlternative } from '../api/sources.js';
-import { trackRowHTML, registerList, coverOf, skeletonTracks, emptyState } from '../ui/components.js';
+import { trackRowHTML, registerList, coverOf, skeletonTracks, emptyState, openMenu } from '../ui/components.js';
 import { esc, pMap } from '../core/util.js';
 import { groupResults, queryMatchScore } from '../core/ranking.js';
 import { player } from '../core/player.js';
@@ -247,10 +247,9 @@ export async function render(root, params) {
     }
   }
 
-  /** 行内第三栏来源角标：平台角标 + 洛雪主角标 + 优先级靠前的具体洛雪源角标 */
+  /** 行内第三栏来源角标：平台角标排成一列不换行，洛雪链路折叠成一颗「洛雪音源」按钮 */
   function sourceCellsHTML() {
-    const enabledLxIds = showLx ? getEnabledLxIds(store.settings) : [];
-    const enabledLxList = enabledLxIds
+    const enabledLxList = (showLx ? getEnabledLxIds(store.settings) : [])
       .map((id) => LX_SOURCES.find((s) => s.id === id))
       .filter(Boolean);
 
@@ -258,12 +257,9 @@ export async function render(root, params) {
       const platChips = orderVariants(g.tracks).map((t) => `
         <button type="button" class="src-chip ${g.primary.key === t.key ? 'is-primary-src' : ''}" data-pick-src="${esc(t.key)}" data-src="${esc(t.source)}"
                 title="${esc(SOURCES[t.source]?.name || t.source)}${g.primary.key === t.key ? '（当前默认）' : ''}">${esc(SOURCES[t.source]?.short || t.source)}</button>`).join('');
-      if (!showLx || !enabledLxList.length) return platChips;
-      const topLx = enabledLxList.slice(0, 3).map((lx) => `
-        <button type="button" class="src-chip src-chip--lx" data-src="lx" data-lx-pick="${esc(lx.id)}"
-                title="用洛雪「${esc(lx.name)}」v${esc(lx.version)} 解析播放">${esc(lxShort(lx))}</button>`).join('');
-      return `${platChips}<span class="src-sep"></span><button type="button" class="src-chip src-chip--lx" data-src="lx" data-lx-pick="auto"
-                title="用洛雪音源链路解析播放此曲（按你排序的洛雪源自动选择）">洛雪</button>${topLx}`;
+      if (!enabledLxList.length) return platChips;
+      return `${platChips}<span class="src-sep"></span><button type="button" class="src-chip src-chip--lx" data-src="lx" data-lx-open="1"
+                title="洛雪音源（${enabledLxList.length} 条链路）：点开选一条洛雪源解析播放">洛雪音源<span class="src-chip__count">${enabledLxList.length}</span></button>`;
     });
   }
 
@@ -492,21 +488,41 @@ export async function render(root, params) {
     refreshMeta();
   }
 
-  // 点来源角标：平台角标用该平台版本播；洛雪角标（data-lx-pick）强制走洛雪链路播
+  /** 用指定洛雪链路播这一组（lxId 为 'auto' 时按用户排序自动挑） */
+  function playWithLx(idx, lxId, chipEl) {
+    const g = groups[idx];
+    if (!g?.primary) return;
+    const chosen = { ...g.primary, _lxId: lxId };
+    body.querySelectorAll('.src-chip.is-playing-lx').forEach((el) => el.classList.remove('is-playing-lx'));
+    chipEl?.classList.add('is-playing-lx');
+    const q = groups.map((x, i) => (i === idx ? chosen : x.primary));
+    player.playList(q, idx);
+  }
+
+  // 点来源角标：平台角标用该平台版本播；「洛雪音源」展开一列洛雪链路，选一条即用它播
   body.addEventListener('click', (e) => {
-    const lxChip = e.target.closest('[data-lx-pick]');
-    if (lxChip) {
+    const openEl = e.target.closest('[data-lx-open]');
+    if (openEl) {
       e.preventDefault();
       e.stopPropagation();
-      const rowEl = lxChip.closest('.track');
-      const idx = Number(rowEl?.dataset.index);
-      const g = groups[idx];
-      if (!g?.primary) return;
-      const chosen = { ...g.primary, _lxId: lxChip.dataset.lxPick };
-      body.querySelectorAll('.src-chip.is-playing-lx').forEach((el) => el.classList.remove('is-playing-lx'));
-      lxChip.classList.add('is-playing-lx');
-      const q = groups.map((x, i) => (i === idx ? chosen : x.primary));
-      player.playList(q, idx);
+      const idx = Number(openEl.closest('.track')?.dataset.index);
+      if (!groups[idx]?.primary) return;
+      const lxList = getEnabledLxIds(store.settings)
+        .map((id) => LX_SOURCES.find((s) => s.id === id))
+        .filter(Boolean);
+      if (!lxList.length) {
+        toast('还没有启用的洛雪音源，去「设置 → 洛雪音源」开启');
+        return;
+      }
+      openMenu(openEl, [
+        { label: '自动选择（按你的排序）', icon: 'sync', onClick: () => playWithLx(idx, 'auto', openEl) },
+        { separator: true },
+        ...lxList.map((lx) => ({
+          label: `${lxShort(lx)} · ${lx.name}`,
+          icon: 'link',
+          onClick: () => playWithLx(idx, lx.id, openEl),
+        })),
+      ], { align: 'end' });
       return;
     }
 
@@ -551,7 +567,7 @@ export async function render(root, params) {
     lxToggleBtn.classList.toggle('is-active', showLx);
     store.setSettings({ searchShowLx: showLx });
     renderSourceCells();
-    toast(showLx ? '已在每首歌显示洛雪音源角标（点「洛雪」或源名直接播）' : '已隐藏行内洛雪音源角标');
+    toast(showLx ? '每首歌已显示「洛雪音源」入口（点开选一条链路播）' : '已隐藏行内「洛雪音源」入口');
   });
 
   /** 在音源筛选按钮上显示各自命中数量，没命中的置灰 */
