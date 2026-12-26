@@ -1,8 +1,18 @@
-﻿{
+{
   "version": "2.1.1",
   "versionCode": 231,
   "apk": "https://github.com/90dzdbm/BMFreeMusic/releases/download/v2.1.1/BMFreeMusic-2.1.1.apk",
   "size": 712958,
   "sha256": "df772124e97797b7812b61330cb145a8bf3f3898ae28bfc4691b451b4f1a7ef8",
-  "notes": "v2.1.1：无效备份不再清空喜欢/原数据；完整恢复后播放器停旧曲、应用音量并暂停到恢复曲目；队列过滤按原位置映射不漂移；修复过期 play() 结果导致暂停/误弹手势提示；进度条 touchcancel 立即解冻；歌词按住不计宽限期、松手 2.5 秒后再恢复跟随。"
+  "notes": "v2.1.1：无效备份不再清空喜欢/原数据；完整恢复后播放器停旧曲、应用音量并暂停到恢复曲目；队列过滤按原位置映射不漂移；修复过期 play() 结果导致暂停/误弹手势提示；进度条 touchcancel 立即解冻；歌词按住不计宽限期、松手 2.5 秒后再恢复跟随。",
+  "windows": {
+    "version": "0.1.0-preview.3",
+    "current": "0.1.0-preview.3",
+    "tag": "v2.1.1",
+    "downloadUrl": "https://github.com/90dzdbm/BMFreeMusic/releases/download/v2.1.1/BMFreeMusic-0.1.0-preview.3-win-x64-setup.exe",
+    "releaseUrl": "https://github.com/90dzdbm/BMFreeMusic/releases/tag/v2.1.1",
+    "size": 118339997,
+    "sha256": "0229c357c403c3c24fed4e6430fb984b1a485d1902b1933d3213eeab3e3e2920",
+    "notes": "Windows 0.1.0-preview.3：支持自定义安装位置；修复双击 EXE 无反应与默认数据目录不可写导致的启动失败；补充异常提示、重试和日志。"
+  }
 }
