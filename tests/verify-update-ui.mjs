@@ -1,0 +1,18 @@
+import fs from 'node:fs';
+import path from 'node:path';
+const root = process.cwd();
+const src = (p) => fs.readFileSync(path.join(root, p), 'utf8');
+const update = src('src/js/api/update.js');
+const sponsor = src('src/js/views/sponsor.js');
+const progress = src('src/js/ui/update-progress.js');
+const latest = JSON.parse(src('latest.json'));
+const tail = update.slice(update.indexOf('export function initUpdateCheck()'));
+if (!tail.includes("taskbar.push('正在检查更新'")) throw Error('startup progress missing');
+if (!tail.includes('isWindowsDesktop()')) throw Error('platform branch missing');
+if (!tail.includes('window.bmfmDesktop?.checkUpdate()')) throw Error('desktop probe missing');
+if (!tail.includes('t?.finish(false')) throw Error('failure state missing');
+if (!sponsor.includes('无论你是否赞助，<strong>本软件永远免费使用</strong>，开源万岁')) throw Error('free promise changed');
+if (!sponsor.includes('ALL_SOURCE_KEYS.filter') || sponsor.includes('>9<')) throw Error('source count static');
+if (!progress.includes('aria-live')) throw Error('progress not accessible');
+if (!latest.windows || latest.windows.version !== '0.1.0-preview.3') throw Error('windows manifest missing');
+console.log('update/sponsor static checks: PASS');

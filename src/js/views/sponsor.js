@@ -4,8 +4,13 @@
 
 import { icon } from '../ui/icons.js';
 import { esc } from '../core/util.js';
+import { SOURCES, ALL_SOURCE_KEYS, AGG_SOURCE_KEYS } from '../core/store.js';
+import { isWindowsDesktop } from '../platform/detect.js';
 
 export async function render(root) {
+  // 本地文件是导入入口，不以本地文件冒充在线音源；桌面版暂未接入聚合站。
+  const excluded = new Set(['local', ...(isWindowsDesktop() ? AGG_SOURCE_KEYS : [])]);
+  const sourceCount = ALL_SOURCE_KEYS.filter((key) => SOURCES[key] && !excluded.has(key)).length;
   root.innerHTML = `
     <div class="view">
       <div class="sponsor-page">
@@ -39,12 +44,12 @@ export async function render(root) {
         </div>
 
         <p class="sponsor-page__note">
-          无论你是否赞助，<strong>本播放器永远免费使用</strong>，开源万岁
+          无论你是否赞助，<strong>本软件永远免费使用</strong>，开源万岁
         </p>
 
         <div class="sponsor-page__facts">
           <div class="sponsor-fact">
-            <span class="sponsor-fact__num">9</span>
+            <span class="sponsor-fact__num">${sourceCount}</span>
             <span class="sponsor-fact__label">个音源</span>
           </div>
           <div class="sponsor-fact">

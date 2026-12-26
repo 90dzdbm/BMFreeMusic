@@ -1,6 +1,6 @@
 /**
- * Windows 独立手动更新检查：独立于安卓 latest.json，不下载/不安装 APK。
- * 只返回 GitHub 上的 Windows Release 页面和 x64 安装包链接，由用户在浏览器中手动下载安装。
+ * Windows 检查优先读 Gitee 上的统一 latest.json 的 windows 字段，不下载/不安装 APK。
+ * GitHub 清单与官方发行附件作为后备；只返回本仓库的 Windows 安装包链接，由用户手动下载。
  */
 import { safeFetchRaw } from './gateway';
 
@@ -15,9 +15,10 @@ export interface WindowsManifest {
 }
 
 export const DEFAULT_MANIFEST_URLS = [
-  'https://raw.githubusercontent.com/90dzdbm/BMFreeMusic/main/windows-latest.json',
-  'https://github.com/90dzdbm/BMFreeMusic/releases.atom',
+  'https://gitee.com/zixiaolu66/BMFreeMusic/raw/main/latest.json',
+  'https://raw.githubusercontent.com/90dzdbm/BMFreeMusic/main/latest.json',
 ];
+export const GITHUB_RELEASE_API = 'https://api.github.com/repos/90dzdbm/BMFreeMusic/releases/latest';
 export const GITHUB_RELEASES_PAGE = 'https://github.com/90dzdbm/BMFreeMusic/releases';
 
 /** 允许打开的外部链接：仅限 https 且属于本仓库 Release 页面或 GitHub 资产下载 */
@@ -57,19 +58,20 @@ export function compareVersions(a: string, b: string): number {
 
 export function normalizeManifest(data: any): WindowsManifest | null {
   if (!data || typeof data !== 'object') return null;
-  // 拒绝误喂安卓 latest.json（带 apk 链接或 platform=android）
-  if (data.platform === 'android' || (typeof data.downloadUrl === 'string' && /\.apk($|\?)/i.test(data.downloadUrl))) return null;
-  const rawV = String(data.versionName || data.version || '').replace(/^v/i, '').trim();
+  // 优先使用统一清单中独立的 windows 字段，不能把安卓版本号当作 Windows 版本。
+  const info = data.windows || data.desktop || data;
+  if (info.platform === 'android' || (typeof info.downloadUrl === 'string' && /\.apk($|\?)/i.test(info.downloadUrl))) return null;
+  const rawV = String(info.versionName || info.version || '').replace(/^v/i, '').trim();
   if (!/^\d+\.\d+\.\d+(-preview\.\d+|-[a-zA-Z0-9.-]+)?$/.test(rawV)) return null;
-  const releaseUrl = String(data.releaseUrl || `https://github.com/90dzdbm/BMFreeMusic/releases/tag/${data.tag || `windows-v${rawV}`}`);
-  const downloadUrl = String(data.downloadUrl || `https://github.com/90dzdbm/BMFreeMusic/releases/download/${data.tag || `windows-v${rawV}`}/BMFreeMusic-${rawV}-win-x64-setup.exe`);
+  const releaseUrl = String(info.releaseUrl || `https://github.com/90dzdbm/BMFreeMusic/releases/tag/${info.tag || `windows-v${rawV}`}`);
+  const downloadUrl = String(info.downloadUrl || `https://github.com/90dzdbm/BMFreeMusic/releases/download/${info.tag || `windows-v${rawV}`}/BMFreeMusic-${rawV}-win-x64-setup.exe`);
   return {
     version: rawV,
-    versionName: String(data.versionName || rawV),
-    tag: String(data.tag || `windows-v${rawV}`),
-    notes: String(data.notes || ''),
+    versionName: String(info.versionName || rawV),
+    tag: String(info.tag || `windows-v${rawV}`),
+    notes: String(info.notes || ''),
     releaseUrl: isAllowedExternalUrl(releaseUrl) ? releaseUrl : GITHUB_RELEASES_PAGE,
-    downloadUrl: isAllowedExternalUrl(downloadUrl) ? downloadUrl : releaseUrl,
+    downloadUrl: isAllowedExternalUrl(downloadUrl) ? downloadUrl : (isAllowedExternalUrl(releaseUrl) ? releaseUrl : GITHUB_RELEASES_PAGE),
     publishedAt: data.publishedAt ? String(data.publishedAt) : undefined,
   };
 }
@@ -85,18 +87,20 @@ export async function checkWindowsUpdate(currentVersion: string, opts?: { manife
   source: string;
   error?: string;
 }> {
-  const urls = opts?.manifestUrls || DEFAULT_MANIFEST_URLS.slice(0, 1);
+  const urls = opts?.manifestUrls || DEFAULT_MANIFEST_URLS;
   let lastErr = '';
   for (const url of urls) {
-    const { response, cleanup } = await safeFetchRaw(url, {
-      headers: { Accept: 'application/json', 'User-Agent': `BMFreeMusic-Desktop/${currentVersion}` },
-      headerTimeoutMs: opts?.timeoutMs || 12000,
-      maxRedirects: 3,
-    });
     try {
+      const { response, cleanup } = await safeFetchRaw(url, {
+        headers: { Accept: 'application/json', 'User-Agent': `BMFreeMusic-Desktop/${currentVersion}` },
+        headerTimeoutMs: opts?.timeoutMs || 12000,
+        maxRedirects: 3,
+      });
+      let parsed: WindowsManifest | null = null;
+      try {
       if (response.ok) {
         const text = await response.text();
-        const parsed = normalizeManifest(JSON.parse(text));
+        parsed = normalizeManifest(JSON.parse(text));
         if (parsed) {
           return {
             ok: true,
@@ -109,26 +113,15 @@ export async function checkWindowsUpdate(currentVersion: string, opts?: { manife
             source: url,
           };
         }
-        lastErr = '更新清单格式无效';
+        lastErr = '更新清单缺少 Windows 版本信息';
       } else if (response.status === 404) {
-        // 仓库尚未发布 windows-latest.json：视为「暂未发布预览更新」，如实返回不谎报
-        return {
-          ok: true,
-          current: currentVersion,
-          latest: currentVersion,
-          hasUpdate: false,
-          notes: '远端尚未发布 Windows 桌面版更新清单；可前往 GitHub Releases 查看是否有手动安装包。',
-          releaseUrl: GITHUB_RELEASES_PAGE,
-          downloadUrl: GITHUB_RELEASES_PAGE,
-          source: url,
-        };
+        lastErr = `更新清单不存在（HTTP 404）`;
       } else {
         lastErr = `检查更新失败（HTTP ${response.status}）`;
       }
+      } finally { cleanup(); }
     } catch (e: any) {
       lastErr = `检查更新失败：${e?.message || e}`;
-    } finally {
-      cleanup();
     }
   }
   return {

@@ -1122,6 +1122,35 @@ select.input {
 }
 .taskbar__label { color: var(--label); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .taskbar__sub { color: var(--label-2); font: var(--text-footnote); flex: 0 0 auto; }
+
+/* 启动检查更新：独立浮窗，不抢占后台任务条 */
+.startup-update {
+  position: fixed;
+  left: 50%;
+  top: calc(var(--toolbar-h) + 14px + env(safe-area-inset-top, 0px));
+  transform: translateX(-50%);
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  width: min(420px, calc(100vw - 32px));
+  padding: 14px 16px;
+  border-radius: var(--r-lg);
+  background: var(--toolbar-bg);
+  color: var(--label);
+  box-shadow: var(--shadow-2), 0 0 0 0.5px var(--separator);
+  z-index: 115;
+  pointer-events: none;
+}
+.startup-update__icon { display: grid; place-items: center; flex: 0 0 26px; width: 26px; height: 26px; border-radius: 50%; font-size: 16px; color: var(--accent-text); background: var(--fill-2); }
+.startup-update__body { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+.startup-update__title { font: var(--text-subhead); font-weight: 600; }
+.startup-update__message { color: var(--label-2); font: var(--text-footnote); overflow-wrap: anywhere; }
+.startup-update__track { display: block; height: 3px; margin-top: 4px; border-radius: 3px; background: var(--fill-2); overflow: hidden; }
+.startup-update__track i { display: block; width: 38%; height: 100%; border-radius: inherit; background: var(--accent-text); animation: startup-check-slide 1.3s ease-in-out infinite; }
+.startup-update[data-state="done"] .startup-update__icon { color: var(--success, #188038); }
+.startup-update[data-state="error"] .startup-update__icon { color: var(--error); }
+@keyframes startup-check-slide { from { transform: translateX(-110%); } to { transform: translateX(280%); } }
+@media (prefers-reduced-motion: reduce) { .startup-update__track i { animation: none; width: 60%; margin: auto; } }
 @keyframes bmfm-task-slide {
   0% { transform: translateX(-100%); }
   100% { transform: translateX(360%); }

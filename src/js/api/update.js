@@ -15,6 +15,8 @@ import { openDialog, closeDialog } from '../ui/components.js';
 import { icon } from '../ui/icons.js';
 import { taskbar } from '../ui/taskbar.js';
 import { proxyFetch } from './gateway.js';
+import { isWindowsDesktop } from '../platform/detect.js';
+import { updateProgress } from '../ui/update-progress.js';
 
 const REPO = '90dzdbm/BMFreeMusic';
 const BRANCH = 'main';
@@ -45,6 +47,26 @@ const PROXIES = [
 
 const CURRENT_CODE = 231;
 const CURRENT_NAME = '2.1.1';
+const CURRENT_WINDOWS_NAME = '0.1.0-preview.3';
+
+export function compareWindowsVersion(a, b) {
+  const split = (v) => { const [core, pre = ''] = String(v || '').replace(/^v/i, '').split('-'); return { core: core.split('.').map(Number), pre }; };
+  const x = split(a), y = split(b);
+  for (let i = 0; i < Math.max(x.core.length, y.core.length); i++) {
+    if ((x.core[i] || 0) !== (y.core[i] || 0)) return (x.core[i] || 0) > (y.core[i] || 0) ? 1 : -1;
+  }
+  if (x.pre === y.pre) return 0;
+  if (!x.pre) return 1;
+  if (!y.pre) return -1;
+  return x.pre > y.pre ? 1 : -1;
+}
+
+async function fetchGiteeWindowsLatest(manifest) {
+  const info = manifest.windows || manifest.desktop;
+  const version = String(info?.version || '').replace(/^v/i, '');
+  if (!info || !/^\d+\.\d+\.\d+(?:-preview\.\d+)?$/.test(version)) throw new Error('更新清单缺少 Windows 版本信息');
+  return { info, version };
+}
 
 /* ------------------------------------------------------------------ */
 
@@ -117,18 +139,18 @@ async function fetchLatest(onStep) {
     try {
       if (onStep) onStep(`正在连接加速代理 ${p.replace('https://', '').replace(/\/$/, '')}`);
       const data = await fetchJsonAny(p + RAW_URL, 6500);
-      if (data && data.version) return { data, base: p, via: 'proxy' };
+      if (data && data.version) { await fetchGiteeWindowsLatest(data); return { data, base: p, via: 'proxy' }; }
     } catch { /* 换下一个代理 */ }
   }
   try {
     if (onStep) onStep('尝试直连 GitHub raw');
     const data = await fetchJsonAny(RAW_URL, 7000);
-    if (data && data.version) return { data, base: '', via: 'direct' };
+    if (data && data.version) { await fetchGiteeWindowsLatest(data); return { data, base: '', via: 'direct' }; }
   } catch { /* 继续 */ }
   try {
     if (onStep) onStep('尝试备用地址');
     const data = await fetchJsonAny(FALLBACK_URL, 7000);
-    if (data && data.version) return { data, base: '', via: 'gh' };
+    if (data && data.version) { await fetchGiteeWindowsLatest(data); return { data, base: '', via: 'gh' }; }
   } catch { /* 全挂 */ }
   return null;
 }
@@ -169,7 +191,7 @@ function showGithubUnreachable() {
 
 /* ------------------------------------------------------------------ */
 
-export async function checkUpdate({ silent = true, onStep } = {}) {
+export async function checkUpdate({ silent = true, onStep, windows = false } = {}) {
   let hit;
   try {
     hit = await fetchLatest(onStep);
@@ -184,6 +206,34 @@ export async function checkUpdate({ silent = true, onStep } = {}) {
   }
 
   const { data, base } = hit;
+  if (windows) {
+    const manifest = data.windows || data.desktop;
+    const latest = String(manifest?.version || manifest?.versionName || '').replace(/^v/i, '');
+    if (!manifest || !/^\d+\.\d+\.\d+(?:-preview\.\d+)?$/.test(latest)) {
+      if (!silent) toastError('更新清单中没有 Windows 版本信息，请稍后重试');
+      return { ok: false, error: '更新清单缺少 Windows 版本信息' };
+    }
+    const newer = compareWindowsVersion(latest, manifest.current || CURRENT_WINDOWS_NAME) > 0;
+    if (!newer) {
+      if (!silent) toast(`当前已是最新 Windows 版本 ${manifest.current || CURRENT_WINDOWS_NAME}`);
+      return { ok: true, hasUpdate: false, latest, current: manifest.current || CURRENT_WINDOWS_NAME };
+    }
+    const downloadUrl = String(manifest.downloadUrl || `https://github.com/${REPO}/releases/download/${manifest.tag || 'v' + CURRENT_NAME}` + `/BMFreeMusic-${latest}-win-x64-setup.exe`);
+    if (!/^https:\/\/github\.com\/90dzdbm\/BMFreeMusic\/releases\/download\//.test(downloadUrl)) {
+      if (!silent) toastError('Windows 更新下载地址无效');
+      return { ok: false, error: 'Windows 更新下载地址无效' };
+    }
+    openDialog({
+      title: '发现 Windows 新版本 ' + latest,
+      width: 520,
+      bodyHTML: `<div class="update-dialog"><div class="update-dialog__row"><span class="update-dialog__badge">v${escapeHtml(latest)}</span><span class="update-dialog__meta">当前 ${escapeHtml(manifest.current || CURRENT_WINDOWS_NAME)}</span></div><div class="update-dialog__notes">${manifest.notes ? `<p>${escapeHtml(manifest.notes)}</p>` : ''}</div><p>下载后运行安装程序即可覆盖升级，歌单和账号数据保留。</p></div>`,
+      actions: [
+        { label: '以后再说', variant: 'text', onClick: () => closeDialog() },
+        { label: '下载 Windows 安装包', variant: 'filled', onClick: () => { closeDialog(); window.open(downloadUrl, '_blank', 'noopener'); } },
+      ],
+    });
+    return { ok: true, hasUpdate: true, latest, current: manifest.current || CURRENT_WINDOWS_NAME, downloadUrl, releaseUrl: manifest.releaseUrl || '' };
+  }
   const remoteCode = Number(data.versionCode || 0);
   const remoteName = String(data.version || '0');
 
@@ -271,24 +321,42 @@ function escapeHtml(s) {
 
 /** 启动时调用：有缓存就不重复请求（12 小时内一次） */
 export function initUpdateCheck() {
-  // Windows 桌面版有独立的更新检查（settings → 关于 / updater.ts），不请求安卓 APK 清单
-  if (typeof document !== 'undefined' && document.documentElement?.dataset?.platform === 'windows') return;
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const desktop = isWindowsDesktop();
   const last = store.settings.lastUpdateCheck || 0;
   if (Date.now() - last < 12 * 3600 * 1000) return;
-  setTimeout(() => {
-    const t = taskbar.push('正在检查更新', { indeterminate: true });
-    checkUpdate({
-      silent: true,
-      onStep: (msg) => t.setMessage(msg),
-    }).then((r) => {
+  setTimeout(async () => {
+    const t = desktop ? updateProgress('检查 Windows 更新', `正在检查 Windows 版本 ${CURRENT_WINDOWS_NAME}…`) : taskbar.push('正在检查更新', { indeterminate: true });
+    try {
+      if (desktop) {
+        const r = await window.bmfmDesktop?.checkUpdate();
+        if (!r?.ok) {
+          const message = r?.error || '请检查网络连接后重试';
+          t?.step(message);
+          t?.finish(false, message);
+          return;
+        }
+        store.setSettings({ lastUpdateCheck: Date.now() });
+        t?.finish(true, r.hasUpdate ? `发现新版本 ${r.latest}（当前 ${r.current}）` : `当前已是最新版本 ${r.current}`);
+        if (r.hasUpdate) {
+          openDialog({ title: '发现 Windows 新版本 ' + r.latest, width: 520, bodyHTML: `<div class="update-dialog"><div class="update-dialog__row"><span class="update-dialog__badge">v${escapeHtml(r.latest)}</span><span class="update-dialog__meta">当前 ${escapeHtml(r.current)}</span></div><p style="margin-top:12px">${escapeHtml(r.notes || 'Windows 桌面版更新')}</p></div>`, actions: [{ label: '以后再说', variant: 'text', onClick: () => closeDialog() }, { label: '打开下载页', variant: 'filled', onClick: () => { closeDialog(); void window.bmfmDesktop?.openExternalUrl?.(r.releaseUrl); } }] });
+        }
+        return;
+      }
+      const r = await checkUpdate({ silent: true, onStep: (message) => t.setMessage(message) });
+      if (r && r.ok === false) {
+        t.fail(r.error || '检查更新失败');
+        return;
+      }
       if (r) {
         store.setSettings({ lastUpdateCheck: Date.now() });
         t.done('检查到新版本');
       } else {
         t.done('已是最新版本');
       }
-    }).catch(() => {
-      t.fail('检查更新失败');
-    });
+    } catch {
+      if (desktop) t?.finish(false, '检查更新失败，请检查网络连接后重试');
+      else t?.fail('检查更新失败');
+    }
   }, 2600);
 }
