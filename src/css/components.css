@@ -27,8 +27,16 @@
   -webkit-tap-highlight-color: transparent;
 }
 .btn:active {
-  transform: scale(0.97);
   opacity: 0.86;
+}
+.btn .icon,
+.icon-btn .icon {
+  transition: transform var(--dur-press-out) var(--ease-out);
+}
+.btn:active .icon,
+.icon-btn:active .icon {
+  transform: scale(0.96);
+  transition-duration: var(--dur-press-in);
 }
 .btn:disabled {
   opacity: 0.45;
@@ -106,7 +114,7 @@
               opacity var(--dur-fast) var(--ease-standard);
 }
 .icon-btn:hover { background: var(--fill-2); }
-.icon-btn:active { transform: scale(0.92); background: var(--fill); }
+.icon-btn:active { transform: none; background: var(--fill); }
 .icon-btn.is-on { color: var(--accent-text); background: color-mix(in srgb, var(--accent-fill) 12%, transparent); }
 .icon-btn.is-liked { color: var(--red); }
 
@@ -455,6 +463,24 @@
   -ms-overflow-style: none;
 }
 .track__sources::-webkit-scrollbar { display: none; }
+
+/* 长列表行渲染开销：离屏行跳过绘制并暂停循环动画（DOM 与查询不受影响） */
+.tracklist__body > .track {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 66px;
+}
+.row-enter {
+  animation: bmfm-row-enter 220ms var(--ease-out) both;
+  animation-delay: var(--row-delay, 0ms);
+}
+html.is-hidden .eq,
+html.is-hidden .skeleton::after,
+html.is-hidden .btn--fab .icon {
+  animation-play-state: paused !important;
+}
+.low-end .track {
+  box-shadow: none !important;
+}
 .track__sources > * { flex: 0 0 auto; }
 .src-chip {
   display: inline-flex;
@@ -888,7 +914,11 @@ select.input {
   justify-content: center;
   padding: var(--sp-4);
   z-index: 200;
-  animation: bmfm-fade-in var(--dur-fast) var(--ease-standard);
+  animation: bmfm-fade-in var(--dur-scrim) var(--ease-standard);
+}
+.scrim.is-closing {
+  animation: bmfm-fade-out var(--dur-scrim-out) var(--ease-exit) forwards;
+  pointer-events: none;
 }
 
 .dialog {
@@ -900,7 +930,18 @@ select.input {
   border-radius: var(--r-xl);
   padding: var(--sp-6);
   box-shadow: var(--shadow-3);
-  animation: bmfm-pop var(--dur-base) var(--ease-spring);
+  animation: bmfm-dialog-in var(--dur-modal) var(--ease-out) both;
+}
+.scrim.is-closing .dialog {
+  animation: bmfm-dialog-out var(--dur-modal-out) var(--ease-exit) forwards;
+}
+@keyframes bmfm-dialog-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes bmfm-dialog-out {
+  from { opacity: 1; transform: translateY(0) scale(1); }
+  to { opacity: 0; transform: translateY(4px) scale(0.985); }
 }
 .dialog__title {
   font: var(--text-title-3);
@@ -1060,13 +1101,16 @@ select.input {
 .taskbar__fill {
   display: block;
   height: 100%;
-  width: 0%;
+  width: 100%;
   border-radius: 2px;
   background: var(--accent-fill);
-  transition: width var(--dur-base) var(--ease-standard);
+  transform: scaleX(0);
+  transform-origin: 0 50%;
+  transition: transform var(--dur-base) var(--ease-standard);
 }
 .taskbar.is-indeterminate .taskbar__fill {
   width: 38%;
+  transform: none;
   animation: bmfm-task-slide 1.2s ease-in-out infinite;
 }
 .taskbar__text {

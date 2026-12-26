@@ -186,7 +186,7 @@ export function emptyState({ iconName = 'music', title = '这里空空如也', d
 let activeDialog = null;
 
 export function openDialog({ title, desc = '', bodyHTML = '', actions = [], width = null, onMount = null }) {
-  closeDialog();
+  closeDialog(activeDialog, { immediate: true });
   const host = document.getElementById('modalHost');
   const scrim = document.createElement('div');
   scrim.className = 'scrim';
@@ -198,6 +198,7 @@ export function openDialog({ title, desc = '', bodyHTML = '', actions = [], widt
       <div class="dialog__actions"></div>
     </div>`;
 
+  const closeThis = () => closeDialog(scrim);
   const actionsEl = scrim.querySelector('.dialog__actions');
   actions.forEach((a) => {
     const btn = document.createElement('button');
@@ -205,16 +206,16 @@ export function openDialog({ title, desc = '', bodyHTML = '', actions = [], widt
     btn.textContent = a.label;
     btn.addEventListener('click', async () => {
       if (a.onClick) {
-        const r = await a.onClick({ dialog: scrim, close: closeDialog, button: btn });
+        const r = await a.onClick({ dialog: scrim, close: closeThis, button: btn });
         if (r === false) return;
       }
-      if (a.keepOpen !== true) closeDialog();
+      if (a.keepOpen !== true) closeThis();
     });
     actionsEl.appendChild(btn);
   });
 
   scrim.addEventListener('click', (e) => {
-    if (e.target === scrim) closeDialog();
+    if (e.target === scrim) closeThis();
   });
 
   host.appendChild(scrim);
@@ -222,7 +223,7 @@ export function openDialog({ title, desc = '', bodyHTML = '', actions = [], widt
 
   const onKey = (e) => {
     if (e.key === 'Escape') {
-      closeDialog();
+      closeThis();
       document.removeEventListener('keydown', onKey);
     }
   };
@@ -233,17 +234,26 @@ export function openDialog({ title, desc = '', bodyHTML = '', actions = [], widt
   const firstInput = scrim.querySelector('input, textarea, select');
   setTimeout(() => firstInput?.focus(), 60);
 
-  return { el: scrim, close: closeDialog };
+  return { el: scrim, close: closeThis };
 }
 
-export function closeDialog() {
-  if (!activeDialog) return;
-  const el = activeDialog;
-  activeDialog = null;
+export function closeDialog(target = activeDialog, { immediate = false } = {}) {
+  const el = target || activeDialog;
+  if (!el || el.dataset?.closing === '1') return;
+  if (el.dataset) el.dataset.closing = '1';
+  if (activeDialog === el) activeDialog = null;
   if (el._onKey) document.removeEventListener('keydown', el._onKey);
-  el.style.opacity = '0';
-  el.style.transition = 'opacity 140ms';
-  setTimeout(() => el.remove(), 150);
+  let noAnim = !!immediate;
+  try {
+    noAnim = noAnim
+      || document.documentElement.classList.contains('no-anim')
+      || document.documentElement.classList.contains('low-end')
+      || globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+  } catch { /* noop */ }
+  if (noAnim) { el.remove(); return; }
+  el.classList.add('is-closing');
+  // 超时兜底清理（比退出动画略长），绝不依赖 animationend
+  setTimeout(() => el.remove(), 170);
 }
 
 export function confirmDialog({ title, desc = '', okLabel = '确定', danger = false }) {

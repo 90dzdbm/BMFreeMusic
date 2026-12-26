@@ -7,7 +7,8 @@
 import { store, SOURCES } from '../core/store.js';
 import { searchAll } from '../api/sources.js';
 import { trackRowHTML, registerList, coverOf, skeletonTracks, emptyState, openMenu } from '../ui/components.js';
-import { esc, pMap } from '../core/util.js';
+import { esc, pMap, fmtDuration } from '../core/util.js';
+import { isReducedMotion } from '../core/progressloop.js';
 import { groupResults } from '../core/ranking.js';
 import { player } from '../core/player.js';
 import { icon } from '../ui/icons.js';
@@ -28,15 +29,15 @@ function lxShort(lx) {
   return LX_SHORT[lx.id] || String(lx.name || lx.id).replace(/音乐源|聚合音源|音源/g, '').slice(0, 4);
 }
 
-export async function render(root, params) {
+export function render(root, params) {
   const q = (params.q || '').trim();
-  const settings = store.settings;
 
   if (!q) {
     renderEmpty(root);
-    return;
+    return null;
   }
 
+  const settings = store.settings;
   const enabled = settings.enabledSources || [];
 
   root.innerHTML = `
@@ -107,8 +108,69 @@ export async function render(root, params) {
   let precheckTimer = null;
   let swappedCount = 0;
   const swappedPrimary = new Map(); // group.key -> 换源后选中的 track，避免慢速源合并重算 groups 时被重置
-  let lastGoodCount = 0;
   const checkedGroups = new Set(); // 存 group.key，慢速结果合并后 group 对象重建也不丢失已检状态
+
+  // 按 group.key 复用行 DOM：结果合并、预检刷新、换源只局部更新变化的行
+  const rowsByGroup = new Map();
+  const sharedList = []; // 复用同一个 listId，数组内容原地更新，避免旧行 data-list 失效
+  const listId = registerList(sharedList);
+  let paintRaf = 0;
+  let paintTimer = null;
+  let staggeredDone = false;
+  const enterTimers = new Set();
+  let io = null;
+  let lastScrollAt = 0;
+  let scrollTimer = null;
+  let mainScroller = null;
+  let lastAnchor = null; // 用户主动滚动时记住的「首个可见行」锚点，滚停后据此对齐而不乱跳
+
+  const isScrolling = () => Date.now() - lastScrollAt < 180;
+
+  function captureAnchor() {
+    if (!mainScroller || typeof body?.querySelectorAll !== 'function' || !body.querySelectorAll('.track')) return null;
+    const mainRect = mainScroller.getBoundingClientRect?.();
+    if (!mainRect) return null;
+    const rows = body.querySelectorAll('.track');
+    for (const row of rows) {
+      if (!row?.dataset?.gkey || row.classList?.contains('is-filtered-out')) continue;
+      const r = row.getBoundingClientRect?.();
+      if (!r) continue;
+      if (r.bottom > mainRect.top + 70) {
+        return { key: row.dataset.gkey, offset: r.top - mainRect.top };
+      }
+    }
+    return null;
+  }
+
+  function restoreAnchor(anchor) {
+    if (!anchor || !mainScroller || !body?.querySelectorAll) return;
+    const el = rowsByGroup.get(anchor.key);
+    if (!el || el.classList?.contains('is-filtered-out')) return;
+    const mainRect = mainScroller.getBoundingClientRect?.();
+    const r = el.getBoundingClientRect?.();
+    if (!mainRect || !r) return;
+    const delta = (r.top - mainRect.top) - anchor.offset;
+    if (Math.abs(delta) > 1) {
+      mainScroller.scrollTop = Math.max(0, mainScroller.scrollTop + delta);
+    }
+  }
+
+  const onMainScroll = () => {
+    lastScrollAt = Date.now();
+    // 用户正在滚动时记住首个可见行；滚动开始后第一次变化前优先记录当前锚点
+    if (!lastAnchor) lastAnchor = captureAnchor();
+    body?.classList?.add('is-scrolling');
+    if (scrollTimer) clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(() => {
+      scrollTimer = null;
+      lastScrollAt = 0;
+      body?.classList?.remove('is-scrolling');
+      lastAnchor = null;
+    }, 200);
+  };
+
+  mainScroller = typeof document !== 'undefined' ? document.getElementById?.('main') : null;
+  if (mainScroller?.addEventListener) mainScroller.addEventListener('scroll', onMainScroll, { passive: true });
 
   function syncFilterSummary() {
     if (!foldSummary) return;
@@ -143,7 +205,6 @@ export async function render(root, params) {
   store.addSearchHistory(q);
 
   let loadToken = 0;
-  let loading = false;
 
   function currentFailedCount() {
     let n = 0;
@@ -162,6 +223,7 @@ export async function render(root, params) {
   }
 
   function refreshMeta() {
+    if (canceled) return;
     const failedN = currentFailedCount();
     const hide = !!store.settings.hideUnplayable;
     if (hideFailCount) hideFailCount.textContent = failedN ? String(failedN) : '';
@@ -172,36 +234,365 @@ export async function render(root, params) {
   }
 
   function updatePrecheckStatus(text, running = prechecking) {
+    if (canceled) return;
     precheckAuto?.classList.toggle('is-running', !!running);
     if (precheckText && text !== undefined) precheckText.textContent = text;
+  }
+
+  /** 行内来源格 HTML（洛雪折叠成一颗「洛雪音源」按钮） */
+  function cellsForGroup(g, enabledLxList) {
+    const platChips = orderVariants(g.tracks).map((t) => `
+        <button type="button" class="src-chip ${g.primary.key === t.key ? 'is-primary-src' : ''}" data-pick-src="${esc(t.key)}" data-src="${esc(t.source)}"
+                title="${esc(SOURCES[t.source]?.name || t.source)}${g.primary.key === t.key ? '（当前默认）' : ''}">${esc(SOURCES[t.source]?.short || t.source)}</button>`).join('');
+    if (!enabledLxList.length) return platChips;
+    return `${platChips}<span class="src-sep"></span><button type="button" class="src-chip src-chip--lx" data-src="lx" data-lx-open="1"
+                title="洛雪音源（${enabledLxList.length} 条链路）：点开选一条洛雪源解析播放">洛雪音源<span class="src-chip__count">${enabledLxList.length}</span></button>`;
+  }
+
+  function enabledLxListNow() {
+    return (showLx ? getEnabledLxIds(store.settings) : [])
+      .map((id) => LX_SOURCES.find((s) => s.id === id))
+      .filter(Boolean);
+  }
+
+  function sourceCellsHTML() {
+    const enabledLxList = enabledLxListNow();
+    return groups.map((g) => cellsForGroup(g, enabledLxList));
+  }
+
+  function cellsSig(g) {
+    return `${g.tracks.map((t) => t.key).join(',')}|${g.primary.key}|${showLx ? '1' : '0'}|${getEnabledLxIds(store.settings).length}`;
+  }
+
+  function buildRowHTML(g, i) {
+    const rowHtml = trackRowHTML(g.primary, {
+      index: i,
+      listId,
+      liked: store.isLiked(g.primary),
+      showAlbum: false,
+      showSource: false,
+    });
+    return rowHtml
+      .replace(`data-index="${i}"`, `data-index="${i}" data-gkey="${esc(g.key)}"`)
+      .replace('<div class="track__album">—</div>', `<div class="track__album track__sources">${cellsForGroup(g, enabledLxListNow())}</div>`);
+  }
+
+  function failBadgeHTML(t) {
+    const fail = failInfo(t);
+    if (!fail) return '';
+    return `<span class="track__warn" title="${esc(fail.reason)}">${icon('error', 'icon-xs')}${String(fail.reason || '').startsWith('预检') ? '预检未通过' : '无法播放'}</span>`;
+  }
+
+  function syncRowElement(el, g, i, animateRow = false) {
+    if (!el || !el.querySelector) return;
+    const p = g.primary;
+    const fail = failInfo(p);
+    el.dataset.index = String(i);
+    el.dataset.key = p.key;
+    el.dataset.gkey = g.key;
+    el.dataset.list = listId;
+    el.style?.setProperty?.('--i', String(Math.min(i, 12)));
+    el.classList.toggle('is-unplayable', !!fail);
+    el.classList.toggle('is-filtered-out', !!store.settings.hideUnplayable && isHideable(p));
+
+    const idxEl = el.querySelector('.track__index');
+    if (idxEl && !el.classList.contains('is-current') && !el.querySelector('.eq')) {
+      const num = String(i + 1).padStart(2, '0');
+      if (idxEl.textContent !== num) idxEl.textContent = num;
+    }
+    const nameEl = el.querySelector('.track__name');
+    if (nameEl && nameEl.textContent !== p.name) nameEl.textContent = p.name || '';
+    const artistEl = el.querySelector('.track__artist');
+    if (artistEl && artistEl.textContent !== (p.artist || '')) artistEl.textContent = p.artist || '';
+    const durEl = el.querySelector('.track__dur');
+    const durTxt = p.duration ? fmtDuration(p.duration) : '--:--';
+    if (durEl && durEl.textContent !== durTxt) durEl.textContent = durTxt;
+
+    // 封面：地址没变绝不重设 src，缓存图片不重新淡入
+    const img = el.querySelector('.track__cover');
+    if (img) {
+      const targetSrc = coverOf(p);
+      if (img.getAttribute('src') !== targetSrc) {
+        img.classList.remove('is-broken');
+        delete img.dataset.phDone;
+        img.src = targetSrc;
+      }
+    }
+
+    // 失败标记只局部增删
+    const warnEl = el.querySelector('.track__warn');
+    if (fail && !warnEl) {
+      const titleEl = el.querySelector('.track__title');
+      if (titleEl) titleEl.insertAdjacentHTML('beforeend', failBadgeHTML(p));
+    } else if (!fail && warnEl) {
+      warnEl.remove();
+    } else if (fail && warnEl) {
+      const txt = String(fail.reason || '').startsWith('预检') ? '预检未通过' : '无法播放';
+      warnEl.title = fail.reason || '';
+      if (!warnEl.textContent.includes(txt)) warnEl.innerHTML = icon('error', 'icon-xs') + txt;
+    }
+
+    // 喜欢按钮只在状态变化时更新
+    const liked = store.isLiked(p);
+    if (el.dataset.liked !== String(liked)) {
+      const likeBtn = el.querySelector('[data-act="like"]');
+      if (likeBtn) {
+        likeBtn.innerHTML = icon(liked ? 'heart_filled' : 'heart', 'icon-sm');
+        likeBtn.style.color = liked ? 'var(--google-red-500)' : '';
+        likeBtn.title = liked ? '取消喜欢' : '喜欢';
+      }
+      el.dataset.liked = String(liked);
+    }
+
+    const cell = el.querySelector('.track__sources');
+    if (cell) {
+      const sig = cellsSig(g);
+      if (cell.dataset.sig !== sig) {
+        cell.innerHTML = cellsForGroup(g, enabledLxListNow());
+        cell.dataset.sig = sig;
+      }
+    }
+
+    if (animateRow) {
+      el.classList.add('row-enter');
+      el.style.animationDelay = `${Math.min(i * 14, 98)}ms`;
+      const tm = setTimeout(() => {
+        enterTimers.delete(tm);
+        el.classList?.remove('row-enter');
+        if (el.style) el.style.animationDelay = '';
+      }, 600);
+      enterTimers.add(tm);
+    }
+  }
+
+  function schedulePaint() {
+    if (canceled || paintRaf || paintTimer) return;
+    const flush = () => {
+      paintRaf = 0;
+      if (paintTimer) { clearTimeout(paintTimer); paintTimer = null; }
+      paintNow();
+    };
+    if (typeof requestAnimationFrame === 'function') paintRaf = requestAnimationFrame(flush);
+    else paintTimer = setTimeout(flush, 16);
+  }
+
+  function renderRows() {
+    const primaries = groups.map((g) => g.primary);
+    sharedList.splice(0, sharedList.length, ...primaries);
+
+    const head = `
+      <div class="tracklist__head">
+        <span style="text-align:center">#</span>
+        <span>标题</span>
+        <span>音源 / 洛雪源（点击即播）</span>
+        <span style="text-align:right">时长</span>
+        <span></span>
+      </div>`;
+
+    const canDomReuse = typeof document !== 'undefined'
+      && typeof document.createElement === 'function'
+      && typeof body?.insertBefore === 'function'
+      && typeof body?.querySelector === 'function';
+
+    // 极简测试桩或首帧 skeleton：走一次整段 HTML；此后同一分组键的行 DOM 全部复用
+    if (!canDomReuse || (!rowsByGroup.size && (body.dataset?.skeleton !== '0'))) {
+      body.innerHTML = head + groups.map((g, i) => buildRowHTML(g, i)).join('');
+      if (body.dataset) body.dataset.skeleton = '0';
+      if (!canDomReuse) return;
+      rowsByGroup.clear();
+      body.querySelectorAll('.track[data-gkey]').forEach((el) => {
+        rowsByGroup.set(el.dataset.gkey, el);
+      });
+      staggerNewRows();
+      return;
+    }
+
+    const anchor = (isScrolling() && lastAnchor) ? lastAnchor : captureAnchor();
+    const wanted = new Set(groups.map((g) => g.key));
+    const keepAnims = !staggeredDone;
+
+    // 清除 skeleton / empty 等非数据行元素
+    for (const node of Array.from(body.children || [])) {
+      if (node.classList?.contains('track') && node.dataset?.gkey) continue;
+      if (node.classList?.contains('tracklist__head')) continue;
+      node.remove?.();
+    }
+    if (!body.querySelector('.tracklist__head')) body.insertAdjacentHTML('afterbegin', head);
+
+    let staggerIdx = 0;
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      let el = rowsByGroup.get(g.key);
+      const isNew = !el;
+      if (isNew) {
+        const tmp = document.createElement('div');
+        tmp.innerHTML = buildRowHTML(g, i);
+        el = tmp.firstElementChild;
+        rowsByGroup.set(g.key, el);
+      }
+      // 只在「初次进入页面、该行第一次出现时」给前 8 行加错峰，后续补货/预检刷新绝不重播
+      const doStagger = keepAnims && i < 8 && (isNew || !el.dataset.entered) && !isReducedMotion();
+      el.dataset.entered = '1';
+      syncRowElement(el, g, i, doStagger);
+      if (isNew || doStagger) staggerIdx++;
+    }
+    if (staggerIdx) staggeredDone = true;
+
+    // 按目标顺序做最少的 insertBefore 移动
+    let cursor = body.querySelector('.tracklist__head')?.nextElementSibling || body.firstChild;
+    for (let i = 0; i < groups.length; i++) {
+      const el = rowsByGroup.get(groups[i].key);
+      if (!el) continue;
+      if (el === cursor) {
+        cursor = cursor.nextElementSibling;
+      } else {
+        body.insertBefore(el, cursor);
+      }
+    }
+
+    for (const [key, el] of rowsByGroup) {
+      if (!wanted.has(key)) {
+        el.remove?.();
+        rowsByGroup.delete(key);
+      }
+    }
+
+    // 封面补齐回调绑定到新行
+    for (const g of groups) {
+      for (const t of g.tracks) {
+        if (backfilledCovers.get(t.key)) applyCoverToGroup(g, backfilledCovers.get(t.key));
+      }
+    }
+
+    if (io) for (const el of rowsByGroup.values()) io.observe(el);
+    restoreAnchor(anchor);
+  }
+
+  function staggerNewRows() {
+    if (staggeredDone) return;
+    const list = groups.slice(0, 8);
+    list.forEach((g, i) => {
+      if (isReducedMotion()) return;
+      const el = rowsByGroup.get(g.key);
+      if (el) {
+        el.classList.add('row-enter');
+        el.style.animationDelay = `${Math.min(i * 14, 98)}ms`;
+        const tm = setTimeout(() => {
+          enterTimers.delete(tm);
+          el.classList?.remove('row-enter');
+          if (el.style) el.style.animationDelay = '';
+        }, 600);
+        enterTimers.add(tm);
+      }
+      el && (el.dataset.entered = '1');
+    });
+    staggeredDone = true;
+  }
+
+  const backfilledCovers = new Map();
+
+  function applyCoverToGroup(g, cover) {
+    const el = rowsByGroup.get(g.key);
+    if (!el) return;
+    const img = el.querySelector?.('.track__cover');
+    if (img && cover && !img.src?.includes(cover)) {
+      img.classList.remove('is-broken');
+      delete img.dataset.phDone;
+      // 仅在当前还是占位图或原封面缺失时写入，避免覆盖真实封面
+      if (!pHasRealCover(g.primary)) img.src = coverOf({ ...g.primary, cover });
+    }
+  }
+
+  function pHasRealCover(t) {
+    return !!(t?.cover && /^https?:/i.test(t.cover));
+  }
+
+  function paintNow() {
+    if (canceled) return;
+    if (!allResults.length) {
+      for (const [, el] of rowsByGroup) el.remove?.();
+      rowsByGroup.clear();
+      body.innerHTML = `<div class="tracklist">${emptyState({ iconName: 'search', title: '没有找到相关歌曲', desc: '换个关键词试试' })}</div>`;
+      if (body.dataset) body.dataset.skeleton = '0';
+      baseMeta = '0 条结果';
+      precheckInfo = '';
+      refreshMeta();
+      updateChips({});
+      return;
+    }
+    const grouped = {};
+    allResults.forEach((t) => { (grouped[t.source] ||= []).push(t); });
+    groups = groupResults(allResults, store.settings.prefSources || [], q);
+    for (const g of groups) {
+      const prev = swappedPrimary.get(g.key);
+      if (prev) g.primary = g.tracks.find((t) => t.key === prev.key) || { ...prev, cover: g.cover || prev.cover };
+    }
+    const variants = groups.filter((g) => g.variant).length;
+    const summary = Object.entries(grouped)
+      .map(([s, arr]) => `${SOURCES[s]?.short || s} ${arr.length}`)
+      .join(' · ');
+    baseMeta = variants
+      ? `${groups.length} 首歌（${variants} 个其他版本）— ${summary}`
+      : `${groups.length} 首歌 — ${summary}`;
+    refreshMeta();
+
+    renderRows();
+    updateChips(grouped);
+  }
+
+  function paint() {
+    if (paintRaf || paintTimer) return; // 同帧合并多次 paint
+    if (typeof requestAnimationFrame === 'function') {
+      schedulePaint();
+    } else {
+      // 非浏览器环境（测试桩）同步刷新，行为确定性最好
+      paintNow();
+    }
+  }
+
+  function renderSourceCells() {
+    if (rowsByGroup.size) {
+      const htmls = sourceCellsHTML();
+      groups.forEach((g, i) => {
+        const el = rowsByGroup.get(g.key);
+        const cell = el?.querySelector?.('.track__sources');
+        if (cell) { cell.innerHTML = htmls[i] || ''; cell.dataset.sig = cellsSig(g); }
+      });
+      return;
+    }
+    if (typeof body.querySelectorAll !== 'function') return;
+    const cells = body.querySelectorAll('.track .track__sources');
+    const htmls = sourceCellsHTML();
+    cells.forEach((cell, i) => { if (htmls[i] !== undefined) cell.innerHTML = htmls[i]; });
   }
 
   /** 渐进式搜索：网易云 + QQ 先出结果，其余音源后补 */
   async function load() {
     const token = ++loadToken;
     const sources = Array.from(activeSources).filter((s) => s !== 'lx');
-    const limit = settings.searchLimit || 30;
+    const limit = store.settings.searchLimit || settings.searchLimit || 30;
 
-    loading = true;
     allResults = [];
+    groups = [];
+    backfilledCovers.clear();
     precheckInfo = '';
     checkedGroups.clear();
     swappedPrimary.clear();
     swappedCount = 0;
-    lastGoodCount = 0;
     precheckRunId++;
     if (precheckTimer) { clearTimeout(precheckTimer); precheckTimer = null; }
     prechecking = false;
     updatePrecheckStatus(store.settings.precheckEnabled === false ? '自动预检已关闭（可在设置开启）' : '自动预检：等待首批结果…', false);
-    body.innerHTML = `<div class="tracklist">${skeletonTracks(6)}</div>`;
+    if (body) {
+      body.innerHTML = skeletonTracks(6);
+      if (body.dataset) body.dataset.skeleton = '1';
+    }
     if (meta) meta.textContent = '搜索中…';
 
     const FAST = ['netease', 'qq'];
     const fastList = sources.filter((x) => FAST.includes(x));
     const slowList = sources.filter((x) => !FAST.includes(x));
 
-    // 快/慢两组并发渐进返回，必须始终合并进 allResults（只在 load 开头清空），
-    // 否则慢组（或后返回的一组）会把另一组结果整个覆盖掉。
     const apply = (partial) => {
       if (token !== loadToken || canceled) return;
       const seen = new Set(allResults.map((t) => t.key));
@@ -231,9 +622,11 @@ export async function render(root, params) {
     await Promise.all(jobs);
 
     if (token === loadToken && !canceled) {
-      loading = false;
       if (!allResults.length) {
+        for (const [, el] of rowsByGroup) el.remove?.();
+        rowsByGroup.clear();
         body.innerHTML = emptyState({ iconName: 'search', title: '没有找到相关歌曲', desc: '换个关键词试试' });
+        if (body.dataset) body.dataset.skeleton = '0';
         baseMeta = '0 条结果';
         precheckInfo = '';
         refreshMeta();
@@ -241,105 +634,13 @@ export async function render(root, params) {
         updatePrecheckStatus('自动预检：无结果可检测', false);
       } else {
         paint();
-        runBackfill();
+        runBackfill().catch(() => {});
         schedulePrecheck(300);
       }
     }
   }
 
-  /** 行内第三栏来源角标：平台角标排成一列不换行，洛雪链路折叠成一颗「洛雪音源」按钮 */
-  function sourceCellsHTML() {
-    const enabledLxList = (showLx ? getEnabledLxIds(store.settings) : [])
-      .map((id) => LX_SOURCES.find((s) => s.id === id))
-      .filter(Boolean);
-
-    return groups.map((g) => {
-      const platChips = orderVariants(g.tracks).map((t) => `
-        <button type="button" class="src-chip ${g.primary.key === t.key ? 'is-primary-src' : ''}" data-pick-src="${esc(t.key)}" data-src="${esc(t.source)}"
-                title="${esc(SOURCES[t.source]?.name || t.source)}${g.primary.key === t.key ? '（当前默认）' : ''}">${esc(SOURCES[t.source]?.short || t.source)}</button>`).join('');
-      if (!enabledLxList.length) return platChips;
-      return `${platChips}<span class="src-sep"></span><button type="button" class="src-chip src-chip--lx" data-src="lx" data-lx-open="1"
-                title="洛雪音源（${enabledLxList.length} 条链路）：点开选一条洛雪源解析播放">洛雪音源<span class="src-chip__count">${enabledLxList.length}</span></button>`;
-    });
-  }
-
-  function renderSourceCells() {
-    const cells = body.querySelectorAll('.track .track__sources');
-    const htmls = sourceCellsHTML();
-    cells.forEach((cell, i) => { if (htmls[i] !== undefined) cell.innerHTML = htmls[i]; });
-  }
-
-  function paint() {
-    if (!allResults.length) {
-      if (loading) return;
-      body.innerHTML = emptyState({
-        iconName: 'search',
-        title: '没有找到相关歌曲',
-        desc: '换个关键词试试',
-      });
-      baseMeta = '0 条结果';
-      precheckInfo = '';
-      refreshMeta();
-      updateChips({});
-      return;
-    }
-    const grouped = {};
-    allResults.forEach((t) => { (grouped[t.source] ||= []).push(t); });
-    groups = groupResults(allResults, store.settings.prefSources || [], q);
-    for (const g of groups) {
-      const prev = swappedPrimary.get(g.key);
-      if (prev) g.primary = g.tracks.find((t) => t.key === prev.key) || { ...prev, cover: g.cover || prev.cover };
-    }
-    const variants = groups.filter((g) => g.variant).length;
-    const summary = Object.entries(grouped)
-      .map(([s, arr]) => `${SOURCES[s]?.short || s} ${arr.length}`)
-      .join(' · ');
-    baseMeta = variants
-      ? `${groups.length} 首歌（${variants} 个其他版本）— ${summary}`
-      : `${groups.length} 首歌 — ${summary}`;
-    refreshMeta();
-
-    renderRows();
-    updateChips(grouped);
-  }
-
-  function renderRows() {
-    const primaries = groups.map((g) => g.primary);
-    const listId = registerList(primaries);
-    const head = `
-      <div class="tracklist__head">
-        <span style="text-align:center">#</span>
-        <span>标题</span>
-        <span>音源 / 洛雪源（点击即播）</span>
-        <span style="text-align:right">时长</span>
-        <span></span>
-      </div>`;
-    const cellsHtml = sourceCellsHTML();
-    body.innerHTML = head + groups.map((g, i) => {
-      const rowHtml = trackRowHTML(g.primary, {
-        index: i,
-        listId,
-        liked: store.isLiked(g.primary),
-        showAlbum: false,
-        showSource: false,
-      });
-      // 把第三栏替换为平台 + 洛雪来源按钮组
-      return rowHtml.replace(
-        '<div class="track__album">—</div>',
-        `<div class="track__album track__sources">${cellsHtml[i] || ''}</div>`,
-      );
-    }).join('');
-
-    // 兜底：若模板第三栏内容不是 '—'，也确保每个 .track__album 被替换为来源格
-    body.querySelectorAll('.track').forEach((rowEl, i) => {
-      const cell = rowEl.querySelector('.track__album');
-      if (!cell || cell.classList.contains('track__sources')) return;
-      cell.classList.add('track__sources');
-      cell.innerHTML = cellsHtml[i] || '';
-    });
-  }
-
-  /** 缺封面的曲目（常见为酷我）用网易云 / QQ 的同首歌封面补齐 */
+  /** 缺封面的曲目（常见为酷我）用网易云 / QQ 的同首歌封面补齐（按分组键定位行） */
   async function runBackfill() {
     if (canceled || !allResults.length) return;
     const trackGroupIdx = new Map();
@@ -347,12 +648,18 @@ export async function render(root, params) {
     await backfillCovers(allResults, (t) => {
       if (canceled) return;
       const gi = trackGroupIdx.get(t.key);
-      if (gi === undefined) return;
-      const img = body.querySelector(`.track[data-index="${gi}"] img.track__cover`);
-      if (img) {
-        img.classList.remove('is-broken');
-        delete img.dataset.phDone;
-        img.src = coverOf(t);
+      if (gi === undefined || !groups[gi]) return;
+      const g = groups[gi];
+      backfilledCovers.set(t.key, t.cover);
+      if (rowsByGroup.size) {
+        applyCoverToGroup(g, t.cover);
+      } else if (typeof body?.querySelector === 'function') {
+        const img = body.querySelector(`.track[data-index="${gi}"] img.track__cover`);
+        if (img) {
+          img.classList.remove('is-broken');
+          delete img.dataset.phDone;
+          img.src = coverOf(t);
+        }
       }
     });
   }
@@ -397,7 +704,6 @@ export async function render(root, params) {
           else good++;
         }
       }
-      lastGoodCount = good;
       updatePrecheckStatus(
         `自动预检中 ${done}/${groups.length}${swappedCount ? ` · 已换源 ${swappedCount}` : ''}`,
         true,
@@ -406,11 +712,11 @@ export async function render(root, params) {
       refreshMeta();
     };
 
-    let anySwapped = false;
     while (!canceled && runId === precheckRunId) {
       const pending = groups.filter((g) => !checkedGroups.has(g.key));
       if (!pending.length) break;
       const batch = pending.slice(0, 10);
+      let batchSwapped = false;
       await pMap(batch, async (g) => {
         if (canceled || runId !== precheckRunId) return;
         try {
@@ -430,28 +736,28 @@ export async function render(root, params) {
               swappedPrimary.set(g.key, merged);
               checkedGroups.add(g.key);
               swappedCount++;
-              anySwapped = true;
+              batchSwapped = true;
             }
           }
           reportProgress();
+          // 单组预检完只更新对应行，不整页刷新
+          if (rowsByGroup.size) {
+            const idx = groups.indexOf(g);
+            const el = rowsByGroup.get(g.key);
+            if (el && idx >= 0) syncRowElement(el, g, idx, false);
+          }
         } catch {
           checkedGroups.add(g.key);
         }
       }, 5);
-      if (anySwapped && !canceled && runId === precheckRunId) {
-        const main = document.getElementById('main');
-        const top = main ? main.scrollTop : null;
-        renderRows();
-        if (main && top !== null) main.scrollTop = top;
-        anySwapped = false;
-      }
+      // 换源可能使 primary 变化，批量结束后复用原行同步一次顺序（带锚点保护）
+      if (batchSwapped && !canceled && runId === precheckRunId) renderRows();
     }
 
     if (canceled || runId !== precheckRunId) return;
     prechecking = false;
     const bad = currentFailedCount();
     const okN = Math.max(0, groups.length - bad);
-    lastGoodCount = okN;
     precheckInfo = `自动预检 ✔ ${okN} / ✘ ${bad}`;
     updatePrecheckStatus(
       `自动预检完成：${okN} 首可播${swappedCount ? ` · 自动换源 ${swappedCount} 首` : ''}${bad ? ` · ${bad} 首暂无可用源` : ''}`,
@@ -470,10 +776,10 @@ export async function render(root, params) {
     const g = groups[idx];
     if (!g?.primary) return;
     const chosen = { ...g.primary, _lxId: lxId };
-    body.querySelectorAll('.src-chip.is-playing-lx').forEach((el) => el.classList.remove('is-playing-lx'));
+    body.querySelectorAll?.('.src-chip.is-playing-lx').forEach((el) => el.classList.remove('is-playing-lx'));
     chipEl?.classList.add('is-playing-lx');
-    const q = groups.map((x, i) => (i === idx ? chosen : x.primary));
-    player.playList(q, idx);
+    const qList = groups.map((x, i) => (i === idx ? chosen : x.primary));
+    player.playList(qList, idx);
   }
 
   // 点来源角标：平台角标用该平台版本播；「洛雪音源」展开一列洛雪链路，选一条即用它播
@@ -523,8 +829,8 @@ export async function render(root, params) {
         toast('该音源预检未通过，尝试直接播放并在播放中自动换源');
       }
     }
-    const q = groups.map((x, i) => (i === idx ? chosenTrack : x.primary));
-    player.playList(q, idx);
+    const qList = groups.map((x, i) => (i === idx ? chosenTrack : x.primary));
+    player.playList(qList, idx);
   });
 
   chipHideFail?.addEventListener('click', () => {
@@ -541,9 +847,18 @@ export async function render(root, params) {
 
   const onFailEvt = (e) => {
     const t = e.detail?.track;
-    if (!t) return;
-    if (!groups.some((g) => g.tracks.some((x) => x.key === t.key))) return;
-    refreshMeta();
+    if (!t || canceled) return;
+    let touched = false;
+    groups.forEach((g, i) => {
+      if (!g.tracks.some((x) => x.key === t.key)) return;
+      touched = true;
+      // 只更新受影响行的标记与隐藏态，绝不重建整张列表
+      if (rowsByGroup.size) {
+        const el = rowsByGroup.get(g.key);
+        if (el) syncRowElement(el, g, i, false);
+      }
+    });
+    if (touched) refreshMeta();
   };
   const onSetEvt = () => refreshMeta();
   document.addEventListener('bmfm-playfail', onFailEvt);
@@ -594,21 +909,43 @@ export async function render(root, params) {
       btn.classList.add('is-active');
     }
     syncFilterSummary();
-    load();
+    load().catch(() => {});
   });
 
-  await load();
+  // 离屏行暂停均衡器等循环动画，降低长列表开销
+  if (typeof IntersectionObserver === 'function' && typeof body.querySelectorAll === 'function') {
+    try {
+      io = new IntersectionObserver((entries) => {
+        for (const en of entries) en.target?.classList?.toggle('is-offscreen', !en.isIntersecting);
+      }, { root: mainScroller || null, rootMargin: '120px' });
+    } catch { io = null; }
+  }
 
-  return () => {
+  // 同步先注册好清理函数并启动加载，绝不把清理函数的注册推迟到搜索完成之后（问题 08）
+  const loadPromise = load().catch(() => {});
+
+  const cleanup = () => {
+    if (canceled) return;
     canceled = true;
     loadToken++;
     precheckRunId++;
+    prechecking = false;
     if (precheckTimer) { clearTimeout(precheckTimer); precheckTimer = null; }
+    if (paintTimer) { clearTimeout(paintTimer); paintTimer = null; }
+    if (paintRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(paintRaf);
+    paintRaf = 0;
+    if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = null; }
+    for (const tm of enterTimers) clearTimeout(tm);
+    enterTimers.clear();
+    io?.disconnect?.();
+    mainScroller?.removeEventListener?.('scroll', onMainScroll);
     document.removeEventListener('bmfm-playfail', onFailEvt);
     document.removeEventListener('bmfm-settings', onSetEvt);
     document.removeEventListener('click', onDocFoldClick);
     document.removeEventListener('keydown', onFoldKeydown);
   };
+  cleanup.done = loadPromise;
+  return cleanup;
 }
 
 function renderEmpty(root) {

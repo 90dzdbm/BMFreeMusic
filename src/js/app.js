@@ -21,6 +21,9 @@ import { verifyAccount } from './views/accounts.js';
 import { taskbar } from './ui/taskbar.js';
 import { deskLyrics } from './ui/desklyrics.js';
 import { isHideable, onPlayfailChange } from './core/playfail.js';
+import {
+  bindSeekSlider, onProgressFrame, isSeekDragging, readAudioProgress, setProgressFill, isReducedMotion,
+} from './core/progressloop.js';
 
 import * as discoverView from './views/discover.js';
 import * as searchView from './views/search.js';
@@ -87,25 +90,64 @@ const VIEWS = {
 };
 
 let cleanup = null;
-
+let routeSeq = 0;
 const NAV_ORDER = ['discover', 'search', 'library', 'transfer', 'accounts', 'settings'];
-let lastNavIndex = 0;
+const navStack = [location.hash || '#/discover'];
+let navPos = 0;
+let prevHashKey = location.hash || '#/discover';
+let prevRouteName = '';
+const scrollPosMap = new Map();
+export const routeStateForTest = { get seq() { return routeSeq; } };
 
 async function route() {
   const { name, params } = parseHash();
+  const h = location.hash || '#/discover';
+  const rt = ++routeSeq;
 
-  // 按导航位置判断前进还是后退，给页面转场定方向
-  const navIdx = NAV_ORDER.indexOf(name);
-  let direction = '';
-  if (navIdx >= 0) {
-    if (navIdx > lastNavIndex) direction = 'is-forward';
-    else if (navIdx < lastNavIndex) direction = 'is-back';
-    lastNavIndex = navIdx;
+  // 1) 同步确定历史前进/返回与转场方向，首次挂载前就定好方向，绝不二次入场
+  let isBack = false;
+  if (navPos > 0 && navStack[navPos - 1] === h) {
+    isBack = true;
+    navPos--;
+  } else if (navPos + 1 < navStack.length && navStack[navPos + 1] === h) {
+    navPos++;
+  } else if (navStack[navPos] !== h) {
+    navStack.splice(navPos + 1);
+    navStack.push(h);
+    navPos++;
+    if (navStack.length > 80) { navStack.shift(); navPos--; }
   }
 
+  const prevNavIdx = NAV_ORDER.indexOf(prevRouteName);
+  const navIdx = NAV_ORDER.indexOf(name);
+  const isSubPage = name === 'playlist' || (name === 'settings' && !!params.page) || name === 'sponsor' || (name === 'accounts' && prevRouteName && prevNavIdx >= 0);
+  let direction = 'is-tab';
+  if (name === prevRouteName && h !== prevHashKey && name === 'search') {
+    direction = 'is-tab';
+  } else if (isBack && (isSubPage || navIdx < 0)) {
+    direction = 'is-back';
+  } else if (isSubPage) {
+    // 设置内同级分类标签互切是同级标签切换，不是深入子页
+    direction = (name === 'settings' && prevRouteName === 'settings') ? 'is-tab' : 'is-forward';
+  } else if (navIdx >= 0 && prevNavIdx >= 0 && navIdx === prevNavIdx && name !== prevRouteName) {
+    direction = 'is-tab';
+  }
+
+  const savedScroll = isBack ? (scrollPosMap.get(h) ?? 0) : 0;
+  if (prevHashKey) scrollPosMap.set(prevHashKey, mainEl()?.scrollTop || 0);
+  if (scrollPosMap.size > 120) scrollPosMap.delete(scrollPosMap.keys().next().value);
+  prevHashKey = h;
+  prevRouteName = name;
   currentRoute = name;
 
-  // 高亮侧栏与底部标签栏（歌单子路由高亮在音乐库）
+  // 2) 立即执行旧页面清理并同步清空旧 DOM，不等新页面渲染完
+  if (cleanup) { try { cleanup(); } catch { /* noop */ } cleanup = null; }
+  const root = viewRoot();
+  root.innerHTML = '';
+  root.classList.remove('is-forward', 'is-back', 'is-tab');
+  if (direction) { void root.offsetWidth; root.classList.add(direction); } // 强制重算以重启动画
+
+  // 高亮侧栏与底部标签栏
   const navHighlight = ({ playlist: 'library', local: 'library', liked: 'library', recent: 'library' })[name] || name;
   document.querySelectorAll('.rail__item, .tabbar__item').forEach((el) => {
     el.classList.toggle('is-active', el.dataset.nav === navHighlight);
@@ -115,28 +157,46 @@ async function route() {
     discover: '发现', search: '搜索', library: '音乐库', playlist: '歌单', accounts: '平台账号',
     transfer: '歌单迁移', settings: '设置', sponsor: '赞助支持',
   })[name] || 'BM Free Music';
-
-  const root = viewRoot();
-  if (cleanup) { try { cleanup(); } catch { /* noop */ } cleanup = null; }
-  root.innerHTML = '';
+  if (!player.current || !player.audio?.src) document.title = name === 'discover' ? 'BM Free Music' : titleOf(name);
 
   const view = VIEWS[name] || discoverView;
+  let renderErr = null;
+  let retCleanup = null;
   try {
-    cleanup = await view.render(root, params);
+    retCleanup = await view.render(root, params);
   } catch (e) {
-    console.error(e);
-    root.innerHTML = `<div class="view"><div class="empty">${icon('error', 'icon-lg')}
-      <h3>页面加载出错</h3><p>${esc(e.message)}</p></div></div>`;
+    renderErr = e;
   }
+
+  // 3) await 返回后核对路由序号：过期则立刻清掉刚注册的清理函数，绝不写 DOM/title/滚动
+  if (rt !== routeSeq) {
+    if (typeof retCleanup === 'function') { try { retCleanup(); } catch { /* noop */ } }
+    return;
+  }
+
+  if (renderErr) {
+    console.error(renderErr);
+    root.innerHTML = `<div class="view"><div class="empty">${icon('error', 'icon-lg')}
+      <h3>页面加载出错</h3><p>${esc(renderErr.message)}</p></div></div>`;
+  }
+  cleanup = typeof retCleanup === 'function' ? retCleanup : null;
 
   hydrateIcons(root);
   applyHideFilter();
-  if (direction) {
-    const v = root.querySelector('.view');
-    if (v) v.classList.add(direction);
+
+  const main = mainEl();
+  if (main) {
+    if (isBack && savedScroll > 0) {
+      // 返回恢复原来的滚动位置（不再先滚到顶再滚回）；等异步封面/列表撑开后再对齐一次
+      main.scrollTop = savedScroll;
+      const reapply = () => { if (rt === routeSeq && Math.abs(main.scrollTop - savedScroll) > 2) main.scrollTop = savedScroll; };
+      setTimeout(reapply, 60);
+      setTimeout(reapply, 220);
+    } else {
+      main.scrollTop = 0;
+    }
   }
-  mainEl().scrollTop = 0;
-  document.title = name === 'discover' ? 'BM Free Music' : titleOf(name);
+  if (!player.current || !player.audio?.src) document.title = name === 'discover' ? 'BM Free Music' : titleOf(name);
 }
 
 function titleOf(name) {
@@ -286,17 +346,28 @@ function initPlaybar() {
     }
   });
 
-  player.on('time', ({ current, duration }) => {
+  let lastCurSec = -1;
+  let lastDurSec = -1;
+  let lastSeekVal = -1;
+  const renderPbProgress = ({ current, duration }, force = false) => {
+    if (isSeekDragging() && !force) return;
     const d = duration || 0;
     if (d > 0) {
-      timeCur.textContent = fmtTime(current);
-      timeDur.textContent = fmtTime(d);
-      seek.style.setProperty('--val', `${(current / d) * 100}%`);
-      if (!seek.matches(':active')) seek.value = String(Math.round((current / d) * 1000));
-    } else {
+      const curSec = Math.floor(current / 1000);
+      const durSec = Math.floor(d / 1000);
+      if (force || curSec !== lastCurSec) { timeCur.textContent = fmtTime(current); lastCurSec = curSec; }
+      if (force || durSec !== lastDurSec) { timeDur.textContent = fmtTime(d); lastDurSec = durSec; }
+      setProgressFill(seek, current / d);
+      const sv = Math.round(Math.min(1, Math.max(0, current / d)) * 1000);
+      if (force || sv !== lastSeekVal) { seek.value = String(sv); lastSeekVal = sv; }
+    } else if (force || lastCurSec !== 0) {
       timeCur.textContent = '0:00';
+      lastCurSec = 0;
     }
-  });
+  };
+
+  player.on('time', (p) => renderPbProgress(p));
+  onProgressFrame((p) => renderPbProgress(p));
 
   player.on('error', ({ message, track }) => {
     toastError(`${track?.name || '曲目'} 播放失败：${message}`);
@@ -343,14 +414,21 @@ function initPlaybar() {
     toastInfo(mode === 'one' ? '单曲循环' : mode === 'all' ? '列表循环' : '不循环');
   });
 
-  seek.addEventListener('input', () => {
-    const d = player.audio.duration || 0;
-    if (d) timeCur.textContent = fmtTime((seek.value / 1000) * d * 1000);
-    seek.style.setProperty('--val', `${(seek.value / 1000) * 100}%`);
-  });
-  seek.addEventListener('change', () => {
-    const d = player.audio.duration || 0;
-    if (d) player.seek((seek.value / 1000) * d * 1000);
+  bindSeekSlider(seek, {
+    onPreview: (ratio) => {
+      // 冻结期间当前时间文字与滑块填充一起按预览比例更新（--val 与 value 已由 bindSeekSlider 写好）
+      const d = player.audio.duration || ((player.current?.duration || 0) / 1000);
+      if (d) {
+        timeCur.textContent = fmtTime(ratio * d * 1000);
+        timeDur.textContent = fmtTime(d);
+      }
+    },
+    onCommit: (ratio) => {
+      const d = player.audio.duration || 0;
+      if (d) player.seek(ratio * d * 1000);
+      renderPbProgress(readAudioProgress(), true);
+    },
+    onCancel: () => renderPbProgress(readAudioProgress(), true),
   });
 
   volume.addEventListener('input', () => {
@@ -407,11 +485,13 @@ function initPlaybar() {
   btnRepeat.classList.toggle('is-on', (s.repeat || 'off') !== 'off');
   setIcon(btnRepeat.querySelector('svg'), s.repeat === 'one' ? 'repeat_one' : 'repeat');
 
-  if (store.state.queue.length && store.state.queueIndex >= 0) {
+  if (store.state.queue.length && store.state.queueIndex >= 0 && store.state.queueIndex < store.state.queue.length) {
     const t = store.state.queue[store.state.queueIndex];
-    coverImg.src = coverOf(t);
-    titleEl.textContent = t.name;
-    artistEl.textContent = t.artist;
+    if (t) {
+      coverImg.src = coverOf(t);
+      titleEl.textContent = t.name || '';
+      artistEl.textContent = t.artist || '';
+    }
   }
 
   // 队列抽屉
@@ -1019,7 +1099,7 @@ function initJobs() {
             ${j.status === 'running' ? `${j.percent}%` : jobStatusText(j.status)}
           </span>
         </div>
-        <div class="linear-progress" style="margin-top:6px"><i style="width:${j.percent}%"></i></div>
+        <div class="linear-progress" style="margin-top:6px"><i style="transform:scaleX(${Math.max(0, Math.min(100, j.percent)) / 100})"></i></div>
         <div style="font:var(--text-caption);color:var(--on-surface-muted);margin-top:4px;min-height:15px">${esc(j.message || '')}</div>
       </div>`).join('');
 

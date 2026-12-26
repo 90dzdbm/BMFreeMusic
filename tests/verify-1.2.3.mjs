@@ -218,7 +218,9 @@ await test('01 渐进式搜索结果合并：快组/慢组无论谁先谁后都�
       },
       querySelectorAll: () => [],
     };
-    await renderSearch(root, { q: '测试' });
+    const c = renderSearch(root, { q: '测试' });
+    await (c && c.done ? c.done : Promise.resolve(c));
+    if (typeof c === 'function') c();
     assert.ok(bodyNode.innerHTML.includes('网易云唯一歌'), `慢组=${slowSrc} 时缺少网易云结果`);
     assert.ok(bodyNode.innerHTML.includes('酷我唯一歌'), `慢组=${slowSrc} 时缺少酷我结果`);
     assert.ok(metaNode.textContent.includes('2 首歌'), `期望汇总 2 首，实际：${metaNode.textContent}`);

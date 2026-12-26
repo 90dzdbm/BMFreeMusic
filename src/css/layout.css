@@ -100,7 +100,16 @@
   transition: color var(--dur-fast) var(--ease-standard);
 }
 .rail__item:hover { background: var(--fill-2); }
-.rail__item:active { transform: scale(0.98); }
+.rail__item:active { transform: none; }
+.rail__item .icon,
+.tabbar__item .icon {
+  transition: transform var(--dur-press-out) var(--ease-out), color var(--dur-fast) var(--ease-standard);
+}
+.rail__item:active .icon,
+.tabbar__item:active .icon {
+  transform: scale(0.96);
+  transition-duration: var(--dur-press-in);
+}
 .rail__item.is-active {
   background: var(--fill-2);
   color: var(--accent-text);
@@ -224,10 +233,14 @@
   max-width: 1360px;
   margin: 0 auto;
   padding: var(--sp-6) clamp(var(--sp-4), 3vw, var(--sp-8)) var(--sp-12);
-  animation: bmfm-fade-in var(--dur-slow) var(--ease-emphasized);
 }
-.view.is-forward { animation: bmfm-rise var(--dur-slow) var(--ease-emphasized); }
-.view.is-back { animation: bmfm-fade-in var(--dur-slow) var(--ease-emphasized); }
+/* 入场方向在 route 里首次挂载前写入 #view；同页筛选/tab 不整页跳动 */
+#view.is-forward > .view { animation: bmfm-view-forward var(--dur-page-in) var(--ease-emphasized) both; }
+#view.is-back > .view { animation: bmfm-view-back var(--dur-page-out) var(--ease-out) both; }
+#view.is-tab > .view,
+.view.is-tab-swap { animation: bmfm-view-tab var(--dur-tab) var(--ease-out) both; }
+.view.is-forward { animation: bmfm-view-forward var(--dur-page-in) var(--ease-emphasized) both; }
+.view.is-back { animation: bmfm-view-back var(--dur-page-out) var(--ease-out) both; }
 
 /* ---------- 底部迷你播放器（Liquid Glass） ---------- */
 .playbar {
@@ -325,14 +338,17 @@
   transform: translateX(calc(100% + 32px));
   opacity: 0;
   visibility: hidden;
-  transition: transform var(--dur-slow) var(--ease-spring),
-              opacity var(--dur-base) var(--ease-standard),
-              visibility var(--dur-slow);
+  transition: transform var(--dur-drawer-out) var(--ease-exit),
+              opacity var(--dur-drawer-out) var(--ease-standard),
+              visibility var(--dur-drawer-out);
 }
 .queue-drawer.is-open {
   transform: translateX(0);
   opacity: 1;
   visibility: visible;
+  transition: transform var(--dur-drawer) var(--ease-spring),
+              opacity var(--dur-drawer) var(--ease-standard),
+              visibility 0s;
 }
 .queue-drawer__head {
   display: flex;
@@ -477,7 +493,7 @@
     height: 23px;
     transition: transform var(--dur-fast) var(--ease-spring);
   }
-  .tabbar__item:active { transform: scale(0.94); }
+  .tabbar__item:active { transform: none; }
   .tabbar__item.is-active {
     color: var(--accent-text);
     background: var(--fill-2);

@@ -109,6 +109,23 @@
   --dur-base: 300ms;
   --dur-slow: 520ms;
   --dur-xslow: 680ms;
+  /* 分场景动效时长：按压 / 标签 / 页面 / 抽屉 / 弹窗 / 全屏播放器 */
+  --dur-press-in: 80ms;
+  --dur-press-out: 145ms;
+  --dur-tab: 160ms;
+  --dur-page-in: 240ms;
+  --dur-page-out: 180ms;
+  --dur-drawer: 260ms;
+  --dur-drawer-out: 200ms;
+  --dur-modal: 180ms;
+  --dur-modal-out: 135ms;
+  --dur-scrim: 140ms;
+  --dur-scrim-out: 105ms;
+  --dur-np-in: 310ms;
+  --dur-np-out: 235ms;
+  --dur-cover: 190ms;
+  --dur-lyric: 140ms;
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
   --ease-standard: cubic-bezier(0.25, 0.1, 0.25, 1);
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);

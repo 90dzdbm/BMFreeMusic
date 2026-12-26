@@ -433,8 +433,11 @@ export class Store {
 
   /* ---------- 队列 ---------- */
   setQueue(tracks, index = 0) {
-    this.state.queue = tracks.slice();
-    this.state.queueIndex = index;
+    this.state.queue = (Array.isArray(tracks) ? tracks : []).filter((t) => t && typeof t === 'object').slice();
+    const n = this.state.queue.length;
+    this.state.queueIndex = n
+      ? (Number.isInteger(index) ? Math.max(0, Math.min(n - 1, index)) : 0)
+      : -1;
     this.flush();
     this.emit('queue', this.state.queue);
   }
@@ -515,16 +518,31 @@ export class Store {
       }
     }
     if (Array.isArray(data.recent)) {
-      const keys = new Set(cur.recent.map(Store.keyOf));
-      for (const t of data.recent) {
+      // 保留策略明确：本机已有最近播放优先（保持原顺序），备份中不重复且能放进 100 条上限的项按备份顺序补入。
+      // 只按最终真正进入 cur.recent 的数量统计 recentAdded，不再出现「报了新增又被 slice 掉」。
+      const keys = new Set();
+      const baseRecent = [];
+      for (const t of cur.recent || []) {
         if (!t || typeof t !== 'object') continue;
         const k = Store.keyOf(t);
         if (keys.has(k)) continue;
         keys.add(k);
-        cur.recent.push(structuredClone(t));
-        counts.recentAdded++;
+        baseRecent.push(t);
+        if (baseRecent.length >= 100) break;
       }
-      cur.recent = cur.recent.slice(0, 100);
+      const fromBackup = [];
+      let added = 0;
+      for (const t of data.recent) {
+        if (!t || typeof t !== 'object') continue;
+        const k = Store.keyOf(t);
+        if (keys.has(k)) continue;
+        if (baseRecent.length + fromBackup.length >= 100) break;
+        keys.add(k);
+        fromBackup.push(structuredClone(t));
+        added++;
+      }
+      cur.recent = baseRecent.concat(fromBackup).slice(0, 100);
+      counts.recentAdded = added;
     }
     if (Array.isArray(data.recentSearches)) {
       const seen = new Set(cur.recentSearches);
@@ -540,6 +558,9 @@ export class Store {
       cur.queueIndex = Number.isInteger(data.queueIndex)
         ? Math.max(cur.queue.length ? 0 : -1, Math.min(cur.queue.length - 1, data.queueIndex))
         : (cur.queue.length ? 0 : -1);
+    } else if (!cur.queue?.length) {
+      cur.queue = [];
+      cur.queueIndex = -1;
     }
     if (data.settings && typeof data.settings === 'object' && !Array.isArray(data.settings)) {
       cur.settings = deepMerge(cur.settings, data.settings);
@@ -551,6 +572,89 @@ export class Store {
       cur.stats = { ...cur.stats, plays: Math.max(cur.stats?.plays || 0, Number(data.stats.plays) || 0) };
     }
     return counts;
+  }
+
+  /**
+   * 纯函数规范化一份完整备份状态（预览与完整恢复共用同一实现，保证预览数字 == 实际恢复结果）。
+   * 在临时对象上完成全部校验；任何异常都不触碰当前 this.state。
+   */
+  _normalizeFullState(data) {
+    const clean = { ...(data && typeof data === 'object' ? data : {}) };
+    delete clean.exportedAt;
+    delete clean.app;
+    const next = migrate(deepMerge(structuredClone(DEFAULT_STATE), structuredClone(clean)));
+    const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
+    if (!isObj(next.settings)) next.settings = structuredClone(DEFAULT_STATE.settings);
+    if (!isObj(next.accounts)) next.accounts = {};
+    if (!isObj(next.stats)) next.stats = { ...DEFAULT_STATE.stats };
+
+    const skipped = { playlists: 0, liked: 0, recent: 0, queueIndexAdjusted: false };
+
+    // 歌单：非法项丢弃，按 id 去重（同名不同 id 全部保留）
+    const plIds = new Set();
+    const playlists = [];
+    for (const p of (Array.isArray(next.playlists) ? next.playlists : [])) {
+      if (!isObj(p)) { skipped.playlists++; continue; }
+      const item = structuredClone(p);
+      if (!Array.isArray(item.tracks)) item.tracks = [];
+      const id = item.id || `pl_${playlists.length}`;
+      if (plIds.has(id)) { skipped.playlists++; continue; }
+      plIds.add(id);
+      item.id = id;
+      playlists.push(item);
+    }
+    next.playlists = playlists;
+
+    // 喜欢：按曲目 key 去重
+    const lKeys = new Set();
+    const liked = [];
+    for (const t of (Array.isArray(next.liked) ? next.liked : [])) {
+      if (!isObj(t)) { skipped.liked++; continue; }
+      const k = Store.keyOf(t);
+      if (lKeys.has(k)) { skipped.liked++; continue; }
+      lKeys.add(k);
+      liked.push(structuredClone(t));
+    }
+    next.liked = liked;
+
+    // 最近播放：按 key 去重、最多 100 条
+    const rKeys = new Set();
+    const recent = [];
+    for (const t of (Array.isArray(next.recent) ? next.recent : [])) {
+      if (!isObj(t)) { skipped.recent++; continue; }
+      const k = Store.keyOf(t);
+      if (rKeys.has(k)) { skipped.recent++; continue; }
+      rKeys.add(k);
+      recent.push(structuredClone(t));
+    }
+    next.recent = recent.slice(0, 100);
+
+    // 搜索历史：去重非字符串、最多 12 条
+    const sSeen = new Set();
+    const searches = [];
+    for (const s of (Array.isArray(next.recentSearches) ? next.recentSearches : [])) {
+      if (typeof s !== 'string' || !s.trim() || sSeen.has(s)) continue;
+      sSeen.add(s);
+      searches.push(s);
+      if (searches.length >= 12) break;
+    }
+    next.recentSearches = searches;
+
+    // 队列与当前索引：非数组回退 []；非法索引按有曲目/空队列收敛
+    const q = (Array.isArray(next.queue) ? next.queue : []).filter(isObj).map((t) => structuredClone(t));
+    if (!q.length) {
+      skipped.queueIndexAdjusted = next.queueIndex !== -1;
+      next.queueIndex = -1;
+    } else if (Number.isInteger(next.queueIndex)) {
+      const ci = Math.max(0, Math.min(q.length - 1, next.queueIndex));
+      skipped.queueIndexAdjusted = ci !== next.queueIndex;
+      next.queueIndex = ci;
+    } else {
+      skipped.queueIndexAdjusted = true;
+      next.queueIndex = 0;
+    }
+    next.queue = q;
+    return { state: next, skipped };
   }
 
   /** 预览导入会产生什么变化（不改 state） */
@@ -568,11 +672,8 @@ export class Store {
       throw err;
     }
     const counts = this._applyMerge(structuredClone(this.state), data);
-    const clean = { ...data };
-    delete clean.exportedAt;
-    delete clean.app;
-    const fullNext = deepMerge(structuredClone(DEFAULT_STATE), clean);
-    return { kind, counts, mergeState: null, fullState: fullNext };
+    const built = this._normalizeFullState(data);
+    return { kind, counts, mergeState: null, fullState: built.state, fullSkipped: built.skipped };
   }
 
   importData(data, { merge = true } = {}) {
@@ -589,34 +690,9 @@ export class Store {
     }
 
     if (!merge) {
-      // 完整恢复：以默认状态为底，整份替换，彻底丢掉当前多余的歌单/喜欢/记录
-      const clean = { ...data };
-      delete clean.exportedAt;
-      delete clean.app;
-      this.state = deepMerge(structuredClone(DEFAULT_STATE), structuredClone(clean));
-      // 完整恢复也保证自带重复项不会塞两份
-      const dedupedPl = [];
-      const plIds = new Set();
-      for (const p of this.state.playlists || []) {
-        if (!p || typeof p !== 'object') continue;
-        if (!Array.isArray(p.tracks)) p.tracks = [];
-        const id = p.id || `pl_${plIds.size}`;
-        if (plIds.has(id)) continue;
-        plIds.add(id);
-        p.id = id;
-        dedupedPl.push(p);
-      }
-      this.state.playlists = dedupedPl;
-      const dedupedLiked = [];
-      const lKeys = new Set();
-      for (const t of this.state.liked || []) {
-        if (!t || typeof t !== 'object') continue;
-        const k = Store.keyOf(t);
-        if (lKeys.has(k)) continue;
-        lKeys.add(k);
-        dedupedLiked.push(t);
-      }
-      this.state.liked = dedupedLiked;
+      // 完整恢复：先在临时对象上验证并规范化，全部成功后才替换 state
+      const built = this._normalizeFullState(data);
+      this.state = built.state;
     } else {
       this._applyMerge(this.state, data);
     }

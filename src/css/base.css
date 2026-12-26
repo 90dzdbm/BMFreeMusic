@@ -179,6 +179,23 @@ img.is-broken {
 /* 动画与降级 */
 @keyframes bmfm-spin { to { transform: rotate(360deg); } }
 @keyframes bmfm-fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes bmfm-fade-out { from { opacity: 1; } to { opacity: 0; } }
+@keyframes bmfm-view-forward {
+  from { opacity: 0.01; transform: translateX(14px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@keyframes bmfm-view-back {
+  from { opacity: 0.01; transform: translateX(-14px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@keyframes bmfm-view-tab {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes bmfm-row-enter {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
 @keyframes bmfm-rise {
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: translateY(0); }

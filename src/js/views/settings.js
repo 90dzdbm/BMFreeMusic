@@ -1114,7 +1114,13 @@ function handleBackupData(data, baseName, mode, root) {
     ${row('歌单数量', cur.playlists.length, cur.playlists.length + info.counts.playlistsAdded)}
     ${row('喜欢曲目', cur.liked.length, cur.liked.length + info.counts.likedAdded)}
     ${row('最近播放', cur.recent.length, Math.min(100, cur.recent.length + info.counts.recentAdded))}
-    <p style="margin-top:8px;font-size:12px;color:var(--on-surface-muted)">歌单跳过同名/同 ID 重复 ${info.counts.playlistsSkipped} 个，喜欢跳过重复 ${info.counts.likedSkipped} 首；设置与账号会与备份合并。</p>`;
+    <p style="margin-top:8px;font-size:12px;color:var(--on-surface-muted)">按歌单 ID 去重（同名不同 ID 的歌单都会保留）：跳过同 ID 歌单 ${info.counts.playlistsSkipped} 个、重复喜欢 ${info.counts.likedSkipped} 首；设置与账号会与备份合并。</p>`;
+
+  const fs = info.fullSkipped || {};
+  const skipNotes = [];
+  if (fs.playlists) skipNotes.push(`重复或无效歌单 ${fs.playlists} 个`);
+  if (fs.liked) skipNotes.push(`重复喜欢 ${fs.liked} 首`);
+  if (fs.queueIndexAdjusted) skipNotes.push('队列播放索引已修正到有效范围');
 
   const fullBody = `
     <p style="margin-bottom:8px;font-size:14px;color:var(--error)"><strong>完整恢复会覆盖当前全部数据</strong>，当前多余的歌单/喜欢/记录将被删除：</p>
@@ -1122,7 +1128,7 @@ function handleBackupData(data, baseName, mode, root) {
     ${row('喜欢曲目', cur.liked.length, (full.liked || []).length)}
     ${row('最近播放', cur.recent.length, (full.recent || []).length)}
     ${row('队列曲目', cur.queue.length, (full.queue || []).length)}
-    <p style="margin-top:8px;font-size:12px;color:var(--on-surface-muted)">设置、外观、账号凭证、播放进度索引也会整体替换为备份文件中的值。</p>`;
+    <p style="margin-top:8px;font-size:12px;color:var(--on-surface-muted)">以上数字已与实际恢复结果一致（按歌单 ID 去重、喜欢按曲目去重，队列索引已校验）${skipNotes.length ? `：${skipNotes.join('、')}` : ''}。设置、外观、账号凭证也会整体替换为备份文件中的值。</p>`;
 
   openDialog({
     title: mode === 'full' ? '确认完整恢复？' : '确认导入方式',
@@ -1172,7 +1178,7 @@ async function renderAbout(root) {
           <div class="about-card" style="border:none;padding:0;width:100%">
             <img src="./assets/icon-192.png" alt="" style="border-radius:14px;box-shadow:var(--shadow-1)">
             <div style="flex:1;min-width:0">
-              <div style="font:var(--text-h3);margin-bottom:4px">BM Free Music <span style="color:var(--on-surface-muted);font-weight:400;font-size:13px">v2.2.3</span></div>
+              <div style="font:var(--text-h3);margin-bottom:4px">BM Free Music <span style="color:var(--on-surface-muted);font-weight:400;font-size:13px">v2.3.0</span></div>
               <p style="color:var(--on-surface-muted);font-size:13px;line-height:1.7">
                 多平台聚合音乐播放器 · Apple HIG 设计语言
               </p>

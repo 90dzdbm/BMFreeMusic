@@ -396,7 +396,7 @@ function paintProgress(root, job) {
         </div>
       </div>
       <div class="linear-progress" style="margin-top:var(--sp-4)">
-        <i id="jobBar" style="width:${job.percent}%"></i>
+        <i id="jobBar" style="transform:scaleX(${job.percent / 100})"></i>
       </div>
       <p style="margin-top:var(--sp-3);font:var(--text-caption);color:var(--on-surface-muted)">
         任务在后台运行，可以放心切到其它页面，顶栏会显示进度。
@@ -429,7 +429,7 @@ function paintProgress(root, job) {
   };
 
   const update = () => {
-    bar.style.width = `${job.percent}%`;
+    bar.style.transform = `scaleX(${Math.max(0, Math.min(100, job.percent)) / 100})`;
     pct.textContent = `${job.percent}%`;
     msg.textContent = job.message || (job.status === 'running' ? '处理中…' : '');
     paintLogs();

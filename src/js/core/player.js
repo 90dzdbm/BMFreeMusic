@@ -18,6 +18,8 @@ class Player {
     this._listeners = new Map();
     this._resolveToken = 0;
     this._autoplayToken = 0;        // pause()/reset() 递增，阻止正在加载的曲目加载完后又自动播放
+    this._userPaused = false;       // 用户明确点击暂停后，在解析、重试、换源期间都保持静音暂停
+    this._recordedToken = -1;       // 每次加载只在第一次真正开始播放时记录一次历史
     this._autoSkipCount = 0;
     this._recoverToken = -1;
     this._sessionFailed = new Set();
@@ -52,6 +54,7 @@ class Player {
     a.addEventListener('play', () => {
       this.state = 'playing';
       this.emit('state', this.state);
+      this._recordPlayOnce(this._resolveToken);
       this._updateMediaSession();
     });
 
@@ -103,6 +106,7 @@ class Player {
 
   /** 播放单曲并替换队列 */
   async playTrack(track, { queue = null, index = 0 } = {}) {
+    this._userPaused = false;
     if (queue) {
       store.setQueue(queue, index);
       this.emit('queue', store.state.queue);
@@ -112,6 +116,7 @@ class Player {
 
   /** 播放整个列表 */
   async playList(tracks, startIndex = 0) {
+    this._userPaused = false;
     const list = (tracks || []).filter(Boolean);
     if (!list.length) return;
     const idx = Math.max(0, Math.min(startIndex, list.length - 1));
@@ -132,11 +137,23 @@ class Player {
     } catch { /* noop */ }
   }
 
+  /** 每次 _load 只在第一次真正开始播放时记一次；暂停续播不重复计数，预载未播不计数 */
+  _recordPlayOnce(token) {
+    if (!this.current || token !== this._resolveToken) return;
+    if (this._recordedToken === token) return;
+    this._recordedToken = token;
+    store.recordPlay(this.current);
+  }
+
   /** 加载并播放 */
   async _load(track, { autoplay = true } = {}) {
     if (!track) return;
     const token = ++this._resolveToken;
     const apToken = this._autoplayToken;
+    const stillWantsPlay = () => autoplay
+      && apToken === this._autoplayToken
+      && !this._userPaused
+      && token === this._resolveToken;
 
     // 先停掉旧音频并清 src：解析期间旧歌绝不能再响
     this._clearAudio();
@@ -166,7 +183,7 @@ class Player {
       this.emit('error', { message: e.message, track });
       this.emit('state', this.state);
       // 歌单里当前这首所有平台都解析不出来时，自动往后切到第一首可播的歌（不无限循环）
-      if (autoplay && store.settings.autoNext) this._skipToPlayable(track, token);
+      if (autoplay && store.settings.autoNext && stillWantsPlay()) this._skipToPlayable(track, token, apToken);
       return;
     }
     if (token !== this._resolveToken) return; // 已被更新的请求取代或已清空
@@ -192,12 +209,11 @@ class Player {
       this.emit('trial', { reason: res.trialReason || '仅找到试听片段', track });
     }
 
-    // 如果加载期间用户暂停了，就不自动播放（保留已加载好的 src 供手动播放）
-    const wantPlay = autoplay && apToken === this._autoplayToken;
+    // 如果加载期间用户暂停了（或 autoplay=false 预载），保持静音暂停供用户稍后手动播放
     this.audio.src = res.url;
     this.audio.load();
 
-    if (wantPlay) {
+    if (stillWantsPlay()) {
       try {
         await this.audio.play();
       } catch (e) {
@@ -206,19 +222,24 @@ class Player {
         return;
       }
       if (token !== this._resolveToken) return;
-    } else if (autoplay) {
-      // 加载中途被 pause() 打断
-      this.audio.pause();
+      if (!stillWantsPlay()) {
+        try { this.audio.pause(); } catch { /* noop */ }
+        return;
+      }
+      this._recordPlayOnce(token);
+    } else {
+      try { this.audio.pause(); } catch { /* noop */ }
+      if (token !== this._resolveToken) return;
       this.state = 'paused';
       this.emit('state', this.state);
-      return;
     }
-    store.recordPlay(track);
   }
 
   /** 音频播放中加载失败（如直链过期/防盗链）：清掉预检缓存重新走一次完整换源，再不行才切下一首 */
   async _recoverAudioError(track, token, msg) {
     if (!track || token !== this._resolveToken) return;
+    const apToken = this._autoplayToken;
+    const canAutoPlay = () => apToken === this._autoplayToken && !this._userPaused && token === this._resolveToken;
     if (this._recoverToken === token) {
       this._clearAudio();
       this.state = 'error';
@@ -227,7 +248,7 @@ class Player {
       this._autoSkipCount++;
       this.emit('error', { message: msg, track });
       this.emit('state', this.state);
-      if (store.settings.autoNext) this._skipToPlayable(track, token);
+      if (store.settings.autoNext && canAutoPlay()) this._skipToPlayable(track, token, apToken);
       return;
     }
     this._recoverToken = token;
@@ -240,7 +261,21 @@ class Player {
       clearFailed(track);
       this.audio.src = res.url;
       this.audio.load();
+      if (!canAutoPlay()) {
+        this.audio.pause();
+        if (token === this._resolveToken) {
+          this.state = 'paused';
+          this.emit('state', this.state);
+        }
+        return;
+      }
       await this.audio.play();
+      if (token !== this._resolveToken) return;
+      if (!canAutoPlay()) {
+        this.audio.pause();
+        return;
+      }
+      this._recordPlayOnce(token);
       if (res.fallbackFrom || res.viaLx) {
         this.emit('fallback', { from: track.source, via: res.matched || null, matched: res.matched || null, lxName: res.viaLx || '', track });
       }
@@ -253,7 +288,7 @@ class Player {
       this._autoSkipCount++;
       this.emit('error', { message: msg, track });
       this.emit('state', this.state);
-      if (store.settings.autoNext) this._skipToPlayable(track, token);
+      if (store.settings.autoNext && canAutoPlay()) this._skipToPlayable(track, token, apToken);
     }
   }
 
@@ -336,6 +371,7 @@ class Player {
 
   /* ---------------- 控制 ---------------- */
   async toggle() {
+    this._userPaused = false;
     if (!this.current) {
       // 没有当前曲目时，从队列或喜欢的歌开始；首次播必须把索引写回队列（否则仍是 -1）
       const q = store.state.queue;
@@ -369,6 +405,7 @@ class Player {
   }
 
   pause() {
+    this._userPaused = true;
     this._autoplayToken++;
     this._waitingGesture = false;
     this.audio.pause();
@@ -380,6 +417,7 @@ class Player {
 
   /** 停止播放并彻底清空当前曲目（清空队列时调用，使未完成的加载立即失效） */
   reset() {
+    this._userPaused = false;
     this._resolveToken++;
     this._autoplayToken++;
     this._waitingGesture = false;
@@ -399,15 +437,15 @@ class Player {
     }
   }
 
-  /** 从队列移除第 index 首；若删的是当前曲目则切到后继曲目，删空则停止 */
+  /** 从队列移除第 index 首；仅删到「正在播放的那一项」（按队列位置而非曲名）才切到后继 */
   async removeFromQueue(index) {
     const q = store.state.queue;
     if (index < 0 || index >= q.length) return;
     const curIdx = store.state.queueIndex;
-    const target = q[index];
-    const isCurrent = index === curIdx || (!this.current && index === 0)
-      || (this.current && target && Store.keyOf(this.current) === Store.keyOf(target));
-    const wasPlaying = !this.audio.paused || this.state === 'playing' || this.state === 'loading';
+    const hasValidCur = Number.isInteger(curIdx) && curIdx >= 0 && curIdx < q.length;
+    // 队列里可能有同名同 ID 的重复曲目：位置有效时只比较位置，绝不用 key 判断「是不是当前这首」
+    const isCurrent = hasValidCur ? index === curIdx : false;
+    const wasPlaying = !this._userPaused && (this.state === 'playing' || this.state === 'loading' || !this.audio.paused);
 
     store.removeFromQueue(index);
     const after = store.state.queue;
@@ -430,6 +468,7 @@ class Player {
   }
 
   async resume() {
+    this._userPaused = false;
     if (!this.current) return this.toggle();
     if (this.state === 'error' || !this.audio.getAttribute('src')) return this._load(this.current);
     this._waitingGesture = false;
@@ -452,6 +491,7 @@ class Player {
 
   /** 下一首；manual=true 表示用户主动切歌（单曲循环时不重复同一首） */
   async next(manual = false) {
+    this._userPaused = false;
     const q = store.state.queue;
     if (!q.length) return;
 
@@ -485,6 +525,7 @@ class Player {
   }
 
   async prev() {
+    this._userPaused = false;
     const q = store.state.queue;
     if (!q.length) return;
     // 播放超过 3 秒时，先回到本曲开头
@@ -509,8 +550,10 @@ class Player {
   }
 
   /** 当前曲彻底失败后自动顺延到后面第一个未失败的曲目（仅向前，不开循环就不回卷） */
-  _skipToPlayable(failedTrack, token) {
+  _skipToPlayable(failedTrack, token, apToken = this._autoplayToken) {
     const q = store.state.queue || [];
+    // 用户已暂停或已换歌/清空：解析或重试失败后绝不自动跳歌或恢复出声
+    if (this._userPaused || apToken !== this._autoplayToken) return;
     if (q.length < 2 || token !== this._resolveToken) return;
     if (this._autoSkipCount >= q.length) return;
     const curIdx = store.state.queueIndex >= 0
@@ -519,6 +562,7 @@ class Player {
     const start = curIdx >= 0 ? curIdx : 0;
     const loop = store.settings.repeat === 'all';
     for (let step = 1; step < q.length; step++) {
+      if (this._userPaused || apToken !== this._autoplayToken) return;
       const raw = start + step;
       if (!loop && raw >= q.length) break;
       const idx = raw % q.length;
@@ -535,7 +579,7 @@ class Player {
   }
 
   async _handleEnded() {
-    if (!store.settings.autoNext) {
+    if (this._userPaused || !store.settings.autoNext) {
       this.state = 'paused';
       this.emit('state', this.state);
       return;
@@ -545,6 +589,7 @@ class Player {
 
   /** 跳到列表中的某一首 */
   async jumpTo(index) {
+    this._userPaused = false;
     const q = store.state.queue;
     if (index < 0 || index >= q.length) return;
     store.state.queueIndex = index;

@@ -99,7 +99,7 @@ function paint(flash = false) {
   el.classList.toggle('is-done', !!info.done);
   el.classList.toggle('is-indeterminate', !!info.indeterminate);
 
-  fill.style.width = info.indeterminate ? '100%' : info.percent + '%';
+  fill.style.transform = info.indeterminate ? 'none' : `scaleX(${Math.max(0, Math.min(100, info.percent)) / 100})`;
   label.textContent = info.title;
   sub.textContent = info.message || '';
 
