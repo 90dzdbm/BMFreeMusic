@@ -1,6 +1,6 @@
 # BM Free Music
 
-> v2.2.1 · 多平台聚合网络音乐播放器 · Apple HIG 风格 · 亮暗双主题 · 安卓应用
+> v2.2.2 · 多平台聚合网络音乐播放器 · Apple HIG 风格 · 亮暗双主题 · 安卓应用
 
 一次搜索同时查询十个来源的曲库（另有 18 条洛雪解析链路参与播放兜底），主音源放不了的会员曲目自动换源：洛雪音源池 → 第三方聚合站 → 按「音源优先级」跨平台换源（含酷我车机完整音源兜底）。支持搜索后自动预检、隐藏无法播放、封面自动补全。装好即用，不需要电脑配合。
 
@@ -18,11 +18,19 @@
 
 ## 安装
 
-`Releases/BMFreeMusic-2.2.1.apk` — 包名 `com.bmfreemusic.app`，Android 6.0+（minSdk 23 / targetSdk 34），versionCode 221。
+`Releases/BMFreeMusic-2.2.2.apk` — 包名 `com.bmfreemusic.app`，Android 6.0+（minSdk 23 / targetSdk 34），versionCode 222。
 
 传到手机点击安装，允许「安装未知来源应用」。覆盖旧版本需要用同一个签名密钥（`android/bmfm.keystore`，别删）。
 
-也可以从 GitHub Releases 下载：<https://github.com/90dzdbm/BMFreeMusic/releases/tag/v2.2.1>
+也可以从 GitHub Releases 下载：<https://github.com/90dzdbm/BMFreeMusic/releases/tag/v2.2.2>
+
+## v2.2.2 更新
+
+- **洛雪能播的歌不再被藏掉**：以前预检 13 秒内拿不到地址就记成「无法播放」，比洛雪链路自己 22 秒的预算还短，链路没跑完就被判死。现在失败分两类——拿到的地址不是音频、或者只有 30 秒试听片段，才算「确定播不了」并参与隐藏；原源超时、洛雪链路超时或报错属于「不确定」，只标「可能播不了」并始终留在列表里，点开照旧走完整换源。
+- **预检窗口放宽**：给洛雪链路的预检时间从 13 秒提到 24 秒，不再半途截断。
+- **隐藏与清理统一判定**：「隐藏无法播放」开关和歌单页的「一键移除不可播放」都改用同一判定，不会再删掉洛雪能播的曲目。
+- **歌词页封面更大**：全屏播放封面桌面 380 → 460 px、展开歌词时 520 px；手机端 270 → 320 px，展开全部歌词时不再把封面整张隐藏，保留一张 200 px 封面。
+- **禁用双指缩放**：viewport 加 `user-scalable=no`，`touch-action` 由 `manipulation` 改为 `pan-x pan-y`，捏合不再缩放整屏界面。
 
 ## v2.2.1 更新
 
