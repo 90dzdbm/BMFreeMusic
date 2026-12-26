@@ -1,10 +1,10 @@
 {
   "version": "2.3.0",
-  "versionCode": 230,
+  "versionCode": 234,
   "apk": "https://github.com/90dzdbm/BMFreeMusic/releases/download/v2.3.0/BMFreeMusic-2.3.0.apk",
-  "size": 708862,
-  "sha256": "a431aac3088d3f50b494cc698d5770945c30fad27db339e16cc3ad4e4eecb693",
-  "notes": "v2.3.0：修复问题.md 全部 10 项问题；全屏播放页/列表/进度条动效重做；Windows 桌面版同步。",
+  "size": 729895,
+  "sha256": "c760c9a61d1cd8e08d23e9198527bc6bd9f031df2dc688fc6e3adfef15c927ae",
+  "notes": "v2.3.0：修复问题.md 全部 10 项问题；全屏播放页/列表/进度条动效重做；Windows 桌面版同步。versionCode 提高到 234，2.1.x 用户可直接覆盖升级。",
   "windows": {
     "version": "2.3.0",
     "current": "2.3.0",

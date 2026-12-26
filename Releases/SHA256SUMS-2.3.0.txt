@@ -1,2 +1,2 @@
-a431aac3088d3f50b494cc698d5770945c30fad27db339e16cc3ad4e4eecb693 *BMFreeMusic-2.3.0.apk
+c760c9a61d1cd8e08d23e9198527bc6bd9f031df2dc688fc6e3adfef15c927ae *BMFreeMusic-2.3.0.apk
 9b0da938a99b8ebcb58b85aa6d07343924c2d3dd2afb07338c82980ffdb35cf9 *BMFreeMusic-2.3.0-win-x64-setup.exe

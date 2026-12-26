@@ -73,6 +73,8 @@ say "2/6 aapt2 link"
   -o "$BUILD/base.apk" \
   -I "$ANDROID_JAR" \
   --manifest "$ANDROID_DIR/AndroidManifest.xml" \
+  --version-code 234 \
+  --version-name "2.3.0" \
   -R "$BUILD/compiled/res.zip" \
   -A "$ANDROID_DIR/assets" \
   --min-sdk-version 23 \
