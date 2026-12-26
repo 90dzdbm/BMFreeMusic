@@ -463,7 +463,7 @@ class Gateway {
                 return jsonResponse(501, {
                     ok: false,
                     code: 'unsupported',
-                    error: 'Windows 0.1.0-preview.3 暂未接入聚合站与在线媒体库接口',
+                    error: `Windows ${types_1.WINDOWS_VERSION} 暂未接入聚合站与在线媒体库接口`,
                 });
             }
             return jsonResponse(404, { ok: false, error: '未知接口' });

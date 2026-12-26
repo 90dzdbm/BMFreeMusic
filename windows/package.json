@@ -1,10 +1,10 @@
 {
   "name": "bmfree-music-windows",
   "productName": "BM Free Music",
-  "version": "1.0.0",
-  "versionLabel": "1.0.0",
+  "version": "2.1.2",
+  "versionLabel": "2.1.2",
   "private": true,
-  "description": "BM Free Music for Windows (Electron, 1.0.0)",
+  "description": "BM Free Music for Windows (Electron, 2.1.2)",
   "main": "dist/index.js",
   "type": "commonjs",
   "author": "BM Free Music",

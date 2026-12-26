@@ -3,16 +3,16 @@
   "versionCode": 232,
   "apk": "https://github.com/90dzdbm/BMFreeMusic/releases/download/v2.1.2/BMFreeMusic-2.1.2.apk",
   "size": 738087,
-  "sha256": "48334afa2aa54b316089744cfeece948c4e6b43865fbadbc21b177dc67aa4fcb",
+  "sha256": "27996e66c4d9481b53c08f27770b97ce1ed286f95b0460139e0b86d46f2cb247",
   "notes": "v2.1.2：恢复启动时的检查更新进度提示；修复赞助页面文案与音源数量。",
   "windows": {
-    "version": "1.0.0",
-    "current": "1.0.0",
+    "version": "2.1.2",
+    "current": "2.1.2",
     "tag": "v2.1.2",
-    "downloadUrl": "https://github.com/90dzdbm/BMFreeMusic/releases/download/v2.1.2/BMFreeMusic-1.0.0-win-x64-setup.exe",
+    "downloadUrl": "https://github.com/90dzdbm/BMFreeMusic/releases/download/v2.1.2/BMFreeMusic-2.1.2-win-x64-setup.exe",
     "releaseUrl": "https://github.com/90dzdbm/BMFreeMusic/releases/tag/v2.1.2",
-    "size": 118341630,
-    "sha256": "2c4462df1f8ea917c3b9a99586ba0e74190768276afc07c38c8135a8f3cb05b7",
-    "notes": "Windows 1.0.0：自定义安装位置；启动失败提示与恢复；更新检查统一使用最新发行版清单。"
+    "size": 118341592,
+    "sha256": "f9965950bf46075f3b4113c99e5849ac5b59711be09d8d392935a0600807a5df",
+    "notes": "v2.1.2：恢复启动时的检查更新进度提示；修复赞助页面文案与音源数量；Windows 安装器支持自定义安装位置。"
   }
 }

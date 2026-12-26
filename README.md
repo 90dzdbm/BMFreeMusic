@@ -1,12 +1,12 @@
 # BM Free Music
 
-> v2.1.2（安卓）· 多平台聚合网络音乐播放器 · Material / Google 设计 · 亮暗双主题 · 安卓应用 + Windows 桌面版（预览 `1.0.0`）
+> v2.1.2（安卓 / Windows）· 多平台聚合网络音乐播放器 · Material / Google 设计 · 亮暗双主题 · 安卓应用 + Windows 桌面版
 
-## Windows 桌面版（预览 `1.0.0`）
+## Windows 桌面版（`2.1.2`）
 
 `windows/` 目录内提供基于 Electron 的 Windows 原生桌面版（`bmfm://app` 协议加载、主进程反代、文件字节流与下载层、独立 `state.json`/`accounts.json` 原子持久化与导入回滚、托盘后台播放与关闭询问框、稳定 `fileId` 本地音频引用与移动后重定位、只认 Windows 更新包）。可直接导入安卓备份（自动过滤聚合站、桌面歌词、blob 与安卓下载路径）。
 
-- 安装包：`Releases/BMFreeMusic-1.0.0-win-x64-setup.exe`（约 113 MB，单文件用户级安装；未做代码签名，SmartScreen 提示选择「更多信息 → 仍要运行」）。
+- 安装包：`Releases/BMFreeMusic-2.1.2-win-x64-setup.exe`（约 113 MB，单文件用户级安装；未做代码签名，SmartScreen 提示选择「更多信息 → 仍要运行」）。
 - 安装到 `%LocalAppData%\BMFreeMusic\app`（**不需要管理员权限，不写 ProgramData**），桌面与开始菜单快捷方式由安装程序立即创建并指向启动器 `BMFreeMusic.exe`；卸载用「设置 → 应用 → BM Free Music」或 `BMFreeMusic.exe --uninstall`，**不会删除**用户数据与下载的音乐文件。
 - 启动器会在本机 Chromium 沙箱被安全软件拦截时自动补 `--no-sandbox`，因此双击在装杀软的机器上也能直接出窗口。
 - 验收：单元测试 20/20、对打包后 exe 的真实 Electron 端到端 21/21（含本地音频 Range 播放、托盘续播、重启一致性与 SSRF 拦截）、自定义路径安装和无参数启动实测通过。

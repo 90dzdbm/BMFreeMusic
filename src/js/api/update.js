@@ -47,7 +47,7 @@ const PROXIES = [
 
 const CURRENT_CODE = 232;
 const CURRENT_NAME = '2.1.2';
-const CURRENT_WINDOWS_NAME = '1.0.0';
+const CURRENT_WINDOWS_NAME = '2.1.2';
 
 export function compareWindowsVersion(a, b) {
   const split = (v) => { const [core, pre = ''] = String(v || '').replace(/^v/i, '').split('-'); return { core: core.split('.').map(Number), pre }; };

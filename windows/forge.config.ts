@@ -38,7 +38,7 @@ const config: ForgeConfig = {
   packagerConfig: {
     name: 'BMFreeMusic',
     executableName: 'BMFreeMusic',
-    appVersion: '0.1.0',
+    appVersion: JSON.parse(fs.readFileSync(path.join(windowsRoot, 'package.json'), 'utf8')).version,
     ...(electronZipDir ? { electronZipDir } : {}),
     asar: true,
     icon: packagedIcon,

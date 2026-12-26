@@ -81,3 +81,12 @@ test('桌面暂存目录排除安卓工程并硬校验', () => {
   has(stageScript, 'AndroidManifest.xml');
   has(stageScript, 'assertNoAndroidManifest');
 });
+
+test('Windows 安装器、应用与统一发行清单共用 2.1.2 版本号', () => {
+  const pkg = JSON.parse(read('package.json'));
+  assert.equal(pkg.version, '2.1.2');
+  assert.equal(pkg.versionLabel, '2.1.2');
+  has(read(path.join('main', 'types.ts')), "WINDOWS_VERSION = '2.1.2'");
+  has(setup, 'const string Version = "2.1.2"');
+  has(buildScript, "const VERSION_LABEL = '2.1.2'");
+});

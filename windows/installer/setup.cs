@@ -40,7 +40,7 @@ sealed class BoundedStream : Stream
 sealed class SetupForm : Form
 {
     const string AppDisplayName = "BM Free Music";
-    const string Version = "1.0.0";
+    const string Version = "2.1.2";
     static readonly byte[] Magic = Encoding.ASCII.GetBytes("BMFMPAY1");
 
     readonly Label titleLabel = new Label();

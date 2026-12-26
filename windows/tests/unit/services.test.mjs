@@ -152,4 +152,8 @@ test('Updater: 仅认 Windows 清单与 GitHub 外链，不识别安卓 APK 清�
   assert.ok(m);
   assert.ok(updMod.compareVersions(m.version, '0.1.0-preview.1') > 0);
   assert.ok(updMod.compareVersions('0.1.0', '0.1.0-preview.1') > 0);
+  const unified = updMod.normalizeManifest({ version: '2.1.2', downloadUrl: 'https://github.com/90dzdbm/BMFreeMusic/releases/download/v2.1.2/BMFreeMusic-2.1.2-win-x64-setup.exe' });
+  assert.equal(unified.version, '2.1.2');
+  assert.equal(updMod.compareVersions(unified.version, '1.0.0'), 1);
+  assert.equal(updMod.compareVersions(unified.version, '2.1.2'), 0);
 });

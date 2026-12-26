@@ -1,5 +1,5 @@
-export const WINDOWS_VERSION = '1.0.0';
-export const WINDOWS_PACKAGE_VERSION = '0.1.0';
+export const WINDOWS_VERSION = '2.1.2';
+export const WINDOWS_PACKAGE_VERSION = WINDOWS_VERSION;
 export const WINDOWS_SCHEME = 'bmfm';
 export const APP_ORIGIN = 'bmfm://app';
 export const DESKTOP_ENTRY_URL = 'bmfm://app/index.html';
