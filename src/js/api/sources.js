@@ -19,6 +19,7 @@ import { proxyJSON, proxyFetch, streamUrl, imgUrl, looseJSON, localAPI } from '.
 import { store, SOURCES, AGG_SOURCE_KEYS } from '../core/store.js';
 import { similarity, normalize, pMap, stripHTML } from '../core/util.js';
 import { baseName, toSimplified } from '../core/ranking.js';
+import { isWindowsDesktop, WIN_UNSUPPORTED_SOURCE_KEYS } from '../platform/detect.js';
 import { kuwoCarUrl, resolveByAnyEnabledLx, resolveByLx, getEnabledLxIds } from './lx.js';
 
 /* ==========================================================================
@@ -947,7 +948,8 @@ export const SOURCE_IMPL = {
 export async function searchAll(keyword, opts = {}) {
   const kw = String(keyword || '').trim();
   if (!kw) return [];
-  const enabled = opts.sources || store.settings.enabledSources || Object.keys(SOURCE_IMPL);
+  let enabled = opts.sources || store.settings.enabledSources || Object.keys(SOURCE_IMPL);
+  if (isWindowsDesktop()) enabled = Array.from(enabled).filter((s) => !WIN_UNSUPPORTED_SOURCE_KEYS.includes(s));
   const limit = opts.limit || store.settings.searchLimit || 30;
   const page = opts.page || 1;
 
@@ -1019,6 +1021,7 @@ export async function getPlaylist(source, id) {
  * 这是「付费歌曲听不了自动切换」的第一道防线：聚合站手里有完整音频。
  */
 export async function findAggregatorMatch(track) {
+  if (isWindowsDesktop()) return null; // Windows 预览版未接入 /api/aggr/*，绝不请求聚合站
   const enabled = store.settings.enabledSources || [];
   const sites = AGG_SOURCE_KEYS.filter((k) => enabled.includes(k) && SOURCE_IMPL[k]);
   if (!sites.length) return null;
@@ -1136,15 +1139,21 @@ export function classifyDuration(actualMs, expectedMs = 0) {
 
 /** 解析播放地址：原源 → 聚合站 → 其它音源，逐级降级（换源结果都会先验一次，试听片段会被跳过） */
 export async function resolveTrack(track, opts = {}) {
+  if (track.source === 'local' && track.extra?.localFileId) {
+    const localUrl = `${store.settings.proxyPrefix || '/api'}/local?id=${encodeURIComponent(track.extra.localFileId)}`;
+    return { url: localUrl, rawUrl: localUrl, isLocal: true };
+  }
   if (track.source === 'local' && track.extra?.blobUrl) {
     return { url: track.extra.blobUrl, rawUrl: track.extra.blobUrl };
   }
 
   // 下载过的曲目优先走本地文件，不走网络。
   // 文件被删或路径失效时才回落到在线音源。
-  const localHit = (store.settings.downloads || []).find((d) => d.key === track.key && d.file);
+  const localHit = (store.settings.downloads || []).find((d) => d.key === track.key && (d.fileId || d.file));
   if (localHit) {
-    const localUrl = `${store.settings.proxyPrefix || '/api'}/local?f=${encodeURIComponent(localHit.file)}`;
+    const localUrl = localHit.fileId
+      ? `${store.settings.proxyPrefix || '/api'}/local?id=${encodeURIComponent(localHit.fileId)}`
+      : `${store.settings.proxyPrefix || '/api'}/local?f=${encodeURIComponent(localHit.file)}`;
     try {
       if (await quickAudioCheck(localUrl, 5000)) {
         return { url: localUrl, rawUrl: localUrl, isLocal: true };

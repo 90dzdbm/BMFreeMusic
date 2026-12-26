@@ -1,0 +1,247 @@
+/**
+ * windows.css — Windows 桌面端专属布局与动效（仅随桌面打包注入，data-platform="windows"）
+ * 设计约束（问题.md 第五节）：
+ *  - ≥1024px：左侧完整导航侧栏 + 底部固定播放条；
+ *  - 860–1023px：左侧收为图标侧栏（绝不切换成底部 tabbar），底部固定播放条完整保留，队列抽屉改浮层；
+ *  - 展开全屏播放页 ~280ms、收起 ~200ms；
+ *  - 隐藏到托盘时暂停均衡器/骨架等装饰动画；
+ *  - 单击选中、双击播放的选中态与拖入文件遮罩。
+ */
+
+html[data-platform="windows"] {
+  --dur-np-in: 280ms;
+  --dur-np-out: 200ms;
+  --sidebar-w: 232px;
+}
+
+/* 桌面端常用控件禁掉文本误选，输入框保持可选 */
+html[data-platform="windows"] .sidebar,
+html[data-platform="windows"] .topbar,
+html[data-platform="windows"] .playbar,
+html[data-platform="windows"] .rail__item {
+  -webkit-user-select: none;
+  user-select: none;
+}
+html[data-platform="windows"] input,
+html[data-platform="windows"] textarea {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* Windows 桌面细滚动条：内容区悬停时可见 */
+html[data-platform="windows"] ::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+html[data-platform="windows"] ::-webkit-scrollbar-thumb {
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+  background-color: rgba(128, 128, 128, 0.34);
+}
+html[data-platform="windows"] ::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(128, 128, 128, 0.56);
+}
+
+/* 单击选中态（双击播放） */
+html[data-platform="windows"] .track {
+  cursor: default;
+}
+html[data-platform="windows"] .track.is-selected {
+  background: var(--secondary-container, rgba(11, 87, 208, 0.12));
+  box-shadow: inset 3px 0 0 var(--primary, #0b57d0);
+}
+html[data-platform="windows"] .track.is-selected .track__title {
+  color: var(--primary);
+}
+html[data-platform="windows"] .track:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+/* 菜单在桌面端更像原生菜单：阴影与最小宽度 */
+html[data-platform="windows"] .menu {
+  min-width: 204px;
+  border-radius: 12px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.22), 0 1px 4px rgba(0, 0, 0, 0.12);
+  padding: 6px;
+}
+
+/* 拖入文件遮罩 */
+.win-drop-overlay {
+  position: fixed;
+  inset: 14px;
+  z-index: 9990;
+  border-radius: 20px;
+  border: 2px dashed var(--primary);
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.win-drop-overlay.is-visible {
+  opacity: 1;
+}
+.win-drop-overlay__box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 24px 36px;
+  border-radius: 16px;
+  background: var(--surface-1, #fff);
+  box-shadow: var(--shadow-2, 0 8px 30px rgba(0,0,0,.2));
+}
+.win-drop-overlay__box strong {
+  font-size: 18px;
+}
+.win-drop-overlay__box span {
+  font-size: 13px;
+  color: var(--on-surface-muted);
+}
+
+/* 队列抽屉在 Windows 桌面统一为右下方浮动卡片，避免挤占/贴死窗口边框 */
+@media (min-width: 860px) {
+  html[data-platform="windows"] #queueDrawer,
+  html[data-platform="windows"] .queue-drawer {
+    top: 74px;
+    right: 14px;
+    bottom: 102px;
+    width: 380px;
+    max-width: calc(100vw - 28px);
+    border-radius: 18px;
+    border: 1px solid var(--separator, var(--outline, rgba(0,0,0,.1)));
+    box-shadow: 0 16px 44px rgba(0, 0, 0, 0.24);
+    overflow: hidden;
+  }
+}
+
+/* 860–1023px：保持桌面布局，不把侧栏换成底部 tabbar，不把播放条变成手机悬浮胶囊 */
+@media (max-width: 1023px) and (min-width: 820px) {
+  html[data-platform="windows"] .tabbar {
+    display: none !important;
+  }
+  html[data-platform="windows"] .sidebar {
+    display: flex !important;
+    flex-direction: column;
+    width: 78px !important;
+    flex: 0 0 78px !important;
+    padding: 14px 8px !important;
+    position: relative !important;
+    inset: auto !important;
+  }
+  html[data-platform="windows"] .sidebar .brand {
+    justify-content: center;
+    padding: 6px 0 14px !important;
+  }
+  html[data-platform="windows"] .sidebar .brand__text,
+  html[data-platform="windows"] .sidebar .brand__sub,
+  html[data-platform="windows"] .sidebar .brand__name {
+    display: none !important;
+  }
+  html[data-platform="windows"] .rail {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: 100%;
+  }
+  html[data-platform="windows"] .rail__item {
+    display: flex !important;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    width: 100%;
+    height: 60px;
+    padding: 6px 2px !important;
+    border-radius: 12px;
+  }
+  html[data-platform="windows"] .rail__item span {
+    font-size: 11px !important;
+    line-height: 1.1 !important;
+    white-space: nowrap;
+    display: block !important;
+  }
+
+  html[data-platform="windows"] .app {
+    flex-direction: row !important;
+    flex-wrap: wrap;
+  }
+  html[data-platform="windows"] .body-col {
+    flex: 1 1 0;
+    min-width: 0;
+    padding-bottom: 88px !important;
+  }
+  html[data-platform="windows"] .main {
+    padding-bottom: 24px !important;
+  }
+
+  /* 底部完整播放条覆盖回桌面形态 */
+  html[data-platform="windows"] .playbar {
+    position: fixed !important;
+    left: 0 !important;
+    right: 0 !important;
+    bottom: 0 !important;
+    top: auto !important;
+    width: 100% !important;
+    height: 88px !important;
+    border-radius: 0 !important;
+    transform: none !important;
+    margin: 0 !important;
+    display: grid !important;
+    grid-template-columns: minmax(200px, 300px) 1fr minmax(180px, 260px) !important;
+    align-items: center !important;
+    padding: 0 20px !important;
+    background: var(--surface-1, #fff) !important;
+    border-top: 1px solid var(--separator, rgba(0,0,0,.1)) !important;
+    box-shadow: none !important;
+    z-index: 60 !important;
+  }
+  html[data-platform="windows"] .playbar #btnShuffle,
+  html[data-platform="windows"] .playbar #btnRepeat {
+    display: inline-flex !important;
+  }
+  html[data-platform="windows"] .playbar .progress,
+  html[data-platform="windows"] .playbar .playbar__progress {
+    display: flex !important;
+  }
+  html[data-platform="windows"] .topbar .brand--compact {
+    display: none !important;
+  }
+}
+
+/* 非常窄的桌面窗口（最小宽 860 附近）防顶栏溢出 */
+@media (max-width: 920px) and (min-width: 820px) {
+  html[data-platform="windows"] .topbar {
+    gap: 8px;
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+  html[data-platform="windows"] .searchbox__kbd {
+    display: none !important;
+  }
+  html[data-platform="windows"] .playbar {
+    grid-template-columns: minmax(160px, 220px) 1fr 150px !important;
+    padding: 0 12px !important;
+  }
+}
+
+/* 隐藏到托盘：保留音频，暂停全部装饰动画与进度绘制 */
+html[data-platform="windows"].is-tray-hidden .eq,
+html[data-platform="windows"].is-tray-hidden .skeleton,
+html[data-platform="windows"].is-tray-hidden .skeleton::after,
+html[data-platform="windows"].is-tray-hidden .nowplaying *,
+html[data-platform="windows"].is-tray-hidden .nowplaying *::before,
+html[data-platform="windows"].is-tray-hidden .nowplaying *::after {
+  animation-play-state: paused !important;
+}
+
+/* 减少动态效果：桌面同样立即落终态 */
+html[data-platform="windows"] body,
+html[data-platform="windows"] .view {
+  scrollbar-gutter: stable;
+}

@@ -273,6 +273,7 @@ await check('暂停中移除当前曲 → 预载下一首 autoplay=false，state
   store.recordPlay = (t) => { recSpy.push(t.id); origRecord(t); };
   try {
     player.state = 'paused';
+    player._userPaused = false; // 模拟用户按下播放（toggle/resume 会先清除暂停意图）
     fakeAudio.dispatch('play'); // 用户按下播放
     fakeAudio.dispatch('play'); // 重复事件/恢复不应重复计数
     assert.equal(recSpy.filter((x) => x === 'rB').length, 1);

@@ -12,6 +12,9 @@ android/assets/
 *.idsig
 Releases/*.apk
 Releases/*.zip
+Releases/*.exe
+windows/out/
+windows/.build/
 
 # ---------- 签名密钥 ----------
 # bmfm.keystore 必须入库！这是「新包盖不住旧包」的根本原因：

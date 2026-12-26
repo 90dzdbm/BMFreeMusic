@@ -1,0 +1,29 @@
+{
+  "name": "bmfree-music-windows",
+  "productName": "BM Free Music",
+  "version": "0.1.0",
+  "versionLabel": "0.1.0-preview.3",
+  "private": true,
+  "description": "BM Free Music for Windows (Electron, preview 0.1.0-preview.3)",
+  "main": "dist/index.js",
+  "type": "commonjs",
+  "author": "BM Free Music",
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/stage.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev": "npm run build && electron-forge start",
+    "start": "npm run build && electron .",
+    "test:unit": "npm run build && node --test tests/unit/*.test.mjs",
+    "test:e2e": "npm run build && node tests/run-e2e.mjs",
+    "package": "npm run build && electron-forge package",
+    "installer": "node scripts/build-installer.mjs"
+  },
+  "devDependencies": {
+    "@electron-forge/cli": "7.11.2",
+    "@electron-forge/maker-squirrel": "7.11.2",
+    "@types/node": "^22.10.2",
+    "electron": "33.4.11",
+    "typescript": "5.6.3"
+  }
+}

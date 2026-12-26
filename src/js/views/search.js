@@ -5,6 +5,7 @@
  */
 
 import { store, SOURCES } from '../core/store.js';
+import { isWindowsDesktop, WIN_UNSUPPORTED_SOURCE_KEYS } from '../platform/detect.js';
 import { searchAll } from '../api/sources.js';
 import { trackRowHTML, registerList, coverOf, skeletonTracks, emptyState, openMenu } from '../ui/components.js';
 import { esc, pMap, fmtDuration } from '../core/util.js';
@@ -55,7 +56,7 @@ export function render(root, params) {
               <span class="src-fold__caret" aria-hidden="true">▾</span>
             </button>
             <div class="chip-row src-fold__panel" id="sourceFilter" hidden>
-              ${Object.entries(SOURCES).filter(([k]) => k !== 'local').map(([k, v]) => `
+              ${Object.entries(SOURCES).filter(([k]) => k !== 'local' && !(isWindowsDesktop() && WIN_UNSUPPORTED_SOURCE_KEYS.includes(k))).map(([k, v]) => `
                 <button class="chip ${enabled.includes(k) ? 'is-active' : ''}" data-filter="${k}">
                   ${esc(v.short)}
                 </button>`).join('')}

@@ -153,6 +153,16 @@ function readLocal() {
 }
 
 function load() {
+  const winBridge = typeof window !== 'undefined' ? window.__BMFM_WINDOWS_STORE__ : null;
+  if (winBridge && typeof winBridge.loadSync === 'function') {
+    try {
+      const st = migrate(deepMerge(structuredClone(DEFAULT_STATE), winBridge.loadSync() || {}));
+      if (!Array.isArray(st.settings.prefSources) || !st.settings.prefSources.length) {
+        st.settings.prefSources = DEFAULT_STATE.settings.prefSources.slice();
+      }
+      return st;
+    } catch { /* 落到常规读取 */ }
+  }
   const native = readNative();
   const local = readLocal();
 
@@ -192,8 +202,76 @@ function migrate(state) {
   return state;
 }
 
+/* 备份文件里各可识别字段要求的类型：用于把「文件级有效性」与「字段级修复」分开 */
+const BACKUP_FIELD_KIND = {
+  playlists: 'array',
+  liked: 'array',
+  recent: 'array',
+  recentSearches: 'array',
+  queue: 'array',
+  queueIndex: 'int',
+  settings: 'object',
+  accounts: 'object',
+  stats: 'object',
+};
+
+function isPlainObj(v) {
+  return !!(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function fieldMatchesKind(v, kind) {
+  if (kind === 'array') return Array.isArray(v);
+  if (kind === 'object') return isPlainObj(v);
+  if (kind === 'int') return Number.isInteger(v);
+  return false;
+}
+
+/** 文件级字段体检：只检查类型是否正确，不修改数据 */
+function inspectBackupFields(data) {
+  const valid = [];
+  const invalid = [];
+  const missing = [];
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { valid, invalid, missing: Object.keys(BACKUP_FIELD_KIND) };
+  }
+  for (const [k, kind] of Object.entries(BACKUP_FIELD_KIND)) {
+    if (data[k] === undefined) missing.push(k);
+    else if (fieldMatchesKind(data[k], kind)) valid.push(k);
+    else invalid.push(k);
+  }
+  return { valid, invalid, missing };
+}
+
+/**
+ * 过滤队列里的非法条目，同时保留原位置映射来推导当前播放索引：
+ * - 原索引对应的条目仍在 → 选它（即使队列里有重复曲目也不会按 ID 错认）；
+ * - 原索引对应的条目已被删掉 → 优先选它后面的第一条有效项，没有后继时选前一条有效项；
+ * - 队列全空 → queueIndex = -1。
+ * 预览、完整恢复与空队列合并共用此函数。
+ */
+function filterQueuePreservingPosition(rawQueue, rawIndex) {
+  if (!Array.isArray(rawQueue)) {
+    return { queue: [], queueIndex: -1, adjusted: rawIndex !== -1 };
+  }
+  const q = [];
+  const origIdx = [];
+  rawQueue.forEach((item, i) => {
+    if (isPlainObj(item)) { origIdx.push(i); q.push(structuredClone(item)); }
+  });
+  if (!q.length) return { queue: [], queueIndex: -1, adjusted: rawIndex !== -1 };
+  if (!Number.isInteger(rawIndex)) {
+    return { queue: q, queueIndex: 0, adjusted: rawIndex !== 0 };
+  }
+  const k = origIdx.findIndex((oi) => oi >= rawIndex);
+  let nextIdx;
+  if (k === -1) nextIdx = q.length - 1;       // 没有后继 → 前一条（此时就是最后一条幸存项）
+  else nextIdx = k;                            // 等于原位置（当前项仍在）或下一条有效项
+  return { queue: q, queueIndex: nextIdx, adjusted: nextIdx !== rawIndex };
+}
+
 export class Store {
   constructor() {
+    this.nativeStoreBridge = (typeof window !== 'undefined' && window.__BMFM_WINDOWS_STORE__) || null;
     this.state = load();
     this._listeners = new Map();
     this._saveTimer = null;
@@ -266,9 +344,14 @@ export class Store {
       }
     }
 
-    const bridge = NATIVE_BRIDGE();
-    if (bridge) {
-      try { bridge.saveStore(json); } catch { /* noop */ }
+    if (this.nativeStoreBridge) {
+      // Windows：把内存快照交给主进程异步持久化（原子临时文件 + 队列串行写入）
+      try { this.nativeStoreBridge.save(this.state); } catch { /* noop */ }
+    } else {
+      const bridge = NATIVE_BRIDGE();
+      if (bridge) {
+        try { bridge.saveStore(json); } catch { /* noop */ }
+      }
     }
   }
 
@@ -301,7 +384,8 @@ export class Store {
   }
 
   setAccount(source, data) {
-    this.state.accounts[source] = { ...data, updatedAt: Date.now() };
+    const normalized = typeof data === 'string' ? { cookie: data } : (data && typeof data === 'object' ? data : {});
+    this.state.accounts[source] = { ...normalized, updatedAt: Date.now() };
     this.flush();
     this.emit('accounts', this.state.accounts);
   }
@@ -486,7 +570,8 @@ export class Store {
     const backupKeys = ['playlists', 'liked', 'settings', 'accounts', 'recent', 'recentSearches', 'queue', 'stats'];
     if (backupKeys.some((k) => data[k] !== undefined)) {
       // 单歌单导出格式是 { name, tracks, ... }，不含上述备份字段，不会被误判
-      return 'backup';
+      // 文件级校验：至少有一个类型正确的可识别字段；{"queue":"bad"} 之类不能只凭字段名进入备份流程
+      return inspectBackupFields(data).valid.length > 0 ? 'backup' : 'invalid';
     }
     if (typeof data.name === 'string' && Array.isArray(data.tracks)) return 'playlist';
     return 'invalid';
@@ -554,10 +639,9 @@ export class Store {
       cur.recentSearches = cur.recentSearches.slice(0, 12);
     }
     if (Array.isArray(data.queue) && !cur.queue.length) {
-      cur.queue = data.queue.filter((t) => t && typeof t === 'object').map((t) => structuredClone(t));
-      cur.queueIndex = Number.isInteger(data.queueIndex)
-        ? Math.max(cur.queue.length ? 0 : -1, Math.min(cur.queue.length - 1, data.queueIndex))
-        : (cur.queue.length ? 0 : -1);
+      const qm = filterQueuePreservingPosition(data.queue, data.queueIndex);
+      cur.queue = qm.queue;
+      cur.queueIndex = qm.queueIndex;
     } else if (!cur.queue?.length) {
       cur.queue = [];
       cur.queueIndex = -1;
@@ -640,20 +724,11 @@ export class Store {
     }
     next.recentSearches = searches;
 
-    // 队列与当前索引：非数组回退 []；非法索引按有曲目/空队列收敛
-    const q = (Array.isArray(next.queue) ? next.queue : []).filter(isObj).map((t) => structuredClone(t));
-    if (!q.length) {
-      skipped.queueIndexAdjusted = next.queueIndex !== -1;
-      next.queueIndex = -1;
-    } else if (Number.isInteger(next.queueIndex)) {
-      const ci = Math.max(0, Math.min(q.length - 1, next.queueIndex));
-      skipped.queueIndexAdjusted = ci !== next.queueIndex;
-      next.queueIndex = ci;
-    } else {
-      skipped.queueIndexAdjusted = true;
-      next.queueIndex = 0;
-    }
-    next.queue = q;
+    // 队列与当前索引：过滤非法项后按原位置映射推导当前索引（当前项幸存选它，被删选下一有效项、无后继选前一项）
+    const qm = filterQueuePreservingPosition(next.queue, next.queueIndex);
+    skipped.queueIndexAdjusted = qm.adjusted;
+    next.queue = qm.queue;
+    next.queueIndex = qm.queueIndex;
     return { state: next, skipped };
   }
 
@@ -661,7 +736,7 @@ export class Store {
   inspectImport(data) {
     const kind = this.classifyImport(data);
     if (kind === 'invalid') {
-      const err = new Error('无法识别的备份文件：里面没有歌单、喜欢、设置等有效备份内容');
+      const err = new Error('无法识别的备份文件：没有任何类型正确的可识别字段（如歌单、喜欢、队列或设置）');
       err.code = 'INVALID_BACKUP';
       throw err;
     }
@@ -673,13 +748,13 @@ export class Store {
     }
     const counts = this._applyMerge(structuredClone(this.state), data);
     const built = this._normalizeFullState(data);
-    return { kind, counts, mergeState: null, fullState: built.state, fullSkipped: built.skipped };
+    return { kind, counts, mergeState: null, fullState: built.state, fullSkipped: built.skipped, fieldReport: inspectBackupFields(data) };
   }
 
   importData(data, { merge = true } = {}) {
     const kind = this.classifyImport(data);
     if (kind === 'invalid') {
-      const err = new Error('无法识别的备份文件格式');
+      const err = new Error('无法识别的备份文件：没有任何类型正确的可识别字段，已拒绝导入');
       err.code = 'INVALID_BACKUP';
       throw err;
     }
@@ -693,11 +768,21 @@ export class Store {
       // 完整恢复：先在临时对象上验证并规范化，全部成功后才替换 state
       const built = this._normalizeFullState(data);
       this.state = built.state;
+      this.flush();
+      this.emit('imported', this.state);
+      // 先让播放器取消旧音频/解析/歌词并暂停到新队列，再广播队列让抽屉刷新到最终索引
+      this.emit('importapplied', { merge: false, queueChanged: true, state: this.state, skipped: built.skipped });
+      this.emit('queue', this.state.queue);
     } else {
+      const prevQueue = this.state.queue;
+      const prevQi = this.state.queueIndex;
       this._applyMerge(this.state, data);
+      this.flush();
+      const queueChanged = this.state.queue !== prevQueue || this.state.queueIndex !== prevQi;
+      this.emit('imported', this.state);
+      this.emit('importapplied', { merge: true, queueChanged, state: this.state });
+      if (queueChanged) this.emit('queue', this.state.queue);
     }
-    this.flush();
-    this.emit('imported', this.state);
     this.emit('playlists', this.state.playlists);
     this.emit('liked', this.state.liked);
     return this.state;

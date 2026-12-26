@@ -43,8 +43,8 @@ const PROXIES = [
   'https://gh-proxy.com/',
 ];
 
-const CURRENT_CODE = 230;
-const CURRENT_NAME = '2.1.0';
+const CURRENT_CODE = 231;
+const CURRENT_NAME = '2.1.1';
 
 /* ------------------------------------------------------------------ */
 
@@ -271,6 +271,8 @@ function escapeHtml(s) {
 
 /** 启动时调用：有缓存就不重复请求（12 小时内一次） */
 export function initUpdateCheck() {
+  // Windows 桌面版有独立的更新检查（settings → 关于 / updater.ts），不请求安卓 APK 清单
+  if (typeof document !== 'undefined' && document.documentElement?.dataset?.platform === 'windows') return;
   const last = store.settings.lastUpdateCheck || 0;
   if (Date.now() - last < 12 * 3600 * 1000) return;
   setTimeout(() => {

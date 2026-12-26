@@ -25,6 +25,8 @@ import { player } from '../core/player.js';
 import { LX_SOURCES, ALL_LX_SOURCE_IDS, DEFAULT_LX_SOURCES, LX_REPO_URL, resolveByLx } from '../api/lx.js';
 import { quickAudioCheck, SOURCE_IMPL } from '../api/sources.js';
 import { pMap } from '../core/util.js';
+import { isWindowsDesktop, WINDOWS_VERSION_LABEL, WIN_UNSUPPORTED_SOURCE_KEYS } from '../platform/detect.js';
+import { sanitizeWindowsBackup } from '../platform/windows.js';
 
 const PAGES = [
   { key: 'appearance', label: '外观', desc: '主题、配色、开屏页、播放器样式', icon: 'palette' },
@@ -206,7 +208,7 @@ async function renderAppearance(root) {
           </div>
         </div>
 
-        <div class="setting-row">
+        <div class="setting-row desk-lyric-row">
           <div class="setting-row__text">
             <div class="setting-row__title">桌面歌词</div>
             <div class="setting-row__desc" id="deskDesc">在应用上层显示当前歌词</div>
@@ -219,7 +221,7 @@ async function renderAppearance(root) {
           </div>
         </div>
 
-        <div class="setting-row">
+        <div class="setting-row desk-lyric-row">
           <div class="setting-row__text">
             <div class="setting-row__title">歌词颜色</div>
             <div class="setting-row__desc">桌面歌词文字颜色</div>
@@ -230,7 +232,7 @@ async function renderAppearance(root) {
           </div>
         </div>
 
-        <div class="setting-row">
+        <div class="setting-row desk-lyric-row">
           <div class="setting-row__text">
             <div class="setting-row__title">歌词透明度</div>
             <div class="setting-row__desc keep-desc" id="deskAlphaDesc">${Math.round((Number(s.deskLyricsAlpha ?? 0.9)) * 100)}%</div>
@@ -241,7 +243,7 @@ async function renderAppearance(root) {
           </div>
         </div>
 
-        <div class="setting-row">
+        <div class="setting-row desk-lyric-row">
           <div class="setting-row__text">
             <div class="setting-row__title">歌词可拖动</div>
             <div class="setting-row__desc keep-desc" id="deskDragDesc">${s.deskLyricsDraggable ? '可拖动' : '已锁定'}</div>
@@ -315,6 +317,8 @@ async function renderAppearance(root) {
     e.target.closest('.setting-row')?.querySelector('.setting-row__desc')
       ?.replaceChildren(`${v} px`);
   });
+
+  if (isWindowsDesktop()) root.querySelectorAll('.desk-lyric-row').forEach((el) => el.remove());
 
   /* ---- 桌面歌词：颜色 / 透明度 / 可拖动 ---- */
   const dc = root.querySelector('#deskColor');
@@ -394,7 +398,7 @@ async function renderAudio(root) {
           </div>
           <div class="setting-row__control">
             <div class="chip-row chip-row--scroll" id="sourceChips">
-              ${Object.entries(SOURCES).filter(([k]) => k !== 'local').map(([k, v]) => `
+              ${Object.entries(SOURCES).filter(([k]) => k !== 'local' && !(isWindowsDesktop() && WIN_UNSUPPORTED_SOURCE_KEYS.includes(k))).map(([k, v]) => `
                 <button class="chip ${(s.enabledSources || []).includes(k) ? 'is-active' : ''}" data-src-chip="${k}">
                   ${esc(v.name)}
                 </button>`).join('')}
@@ -414,7 +418,8 @@ async function renderAudio(root) {
             <div id="prefOrderList">
               ${(() => {
                 const base = ['netease', 'qq', 'kuwo', 'kugou', 'migu'];
-                const extra = pref.filter((k) => base.indexOf(k) < 0 && SOURCES[k] && k !== 'local');
+                const win = isWindowsDesktop();
+                const extra = pref.filter((k) => base.indexOf(k) < 0 && SOURCES[k] && k !== 'local' && !(win && WIN_UNSUPPORTED_SOURCE_KEYS.includes(k)));
                 const ordered = [...pref.filter((k) => base.indexOf(k) >= 0), ...base.filter((k) => pref.indexOf(k) < 0), ...extra];
                 return ordered.map((k, i) => `
                   <div class="setting-row" style="padding:8px 12px;border:1px solid var(--outline-variant);border-radius:12px;margin-bottom:6px">
@@ -944,6 +949,136 @@ async function renderPlayback(root) {
 /* ==========================================================================
    数据
    ========================================================================== */
+
+function aboutVersionLabel() {
+  return isWindowsDesktop() ? 'v' + WINDOWS_VERSION_LABEL + ' 桌面预览版' : 'v2.1.1';
+}
+
+function winDesktopSettingsHTML() {
+  return `
+      <div class="settings-group">
+        <div class="settings-group__head">桌面行为与目录</div>
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">关闭主窗口时</div>
+            <div class="setting-row__desc">选择「最小化到托盘」后音乐会继续播放，点击托盘图标恢复窗口</div>
+          </div>
+          <div class="setting-row__control">
+            <select class="input" id="winCloseBehavior" style="width:220px;height:40px">
+              <option value="ask">每次询问</option>
+              <option value="tray">最小化到托盘（继续播放）</option>
+              <option value="exit">退出播放器（停止播放）</option>
+            </select>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">音乐与下载目录</div>
+            <div class="setting-row__desc keep-desc" id="winMusicDirText">加载中…</div>
+          </div>
+          <div class="setting-row__control" style="display:flex;gap:8px">
+            <button class="btn btn--outline btn--sm" id="btnOpenMusicDir">打开</button>
+            <button class="btn btn--outline btn--sm" id="btnPickMusicDir">更改…</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">配置与数据目录</div>
+            <div class="setting-row__desc">状态保存在 state.json，账号凭证单独保存在 accounts.json；卸载不会删除你的音乐目录</div>
+          </div>
+          <div class="setting-row__control" style="display:flex;gap:8px">
+            <button class="btn btn--outline btn--sm" id="btnOpenCfgDir">定位配置文件</button>
+            <button class="btn btn--outline btn--sm" id="btnOpenDataDir">打开数据目录</button>
+          </div>
+        </div>
+      </div>`;
+}
+
+async function initWindowsDataSettings(root) {
+  const desk = window.bmfmDesktop;
+  if (!desk) return;
+  try {
+    const prefs = await desk.getPreferences();
+    const sel = root.querySelector('#winCloseBehavior');
+    if (sel && prefs?.closeBehavior) sel.value = prefs.closeBehavior;
+    sel?.addEventListener('change', async () => {
+      await desk.setPreferences({ closeBehavior: sel.value });
+      toastSuccess('关闭行为已保存');
+    });
+    const dirEl = root.querySelector('#winMusicDirText');
+    if (dirEl && prefs?.musicDir) dirEl.textContent = prefs.musicDir;
+    const caps = await desk.getCapabilities();
+    const cfgEl = root.querySelector('#cfgPath');
+    if (cfgEl && caps?.paths?.state) cfgEl.textContent = caps.paths.state;
+  } catch (e) { console.warn(e); }
+
+  root.querySelector('#btnPickMusicDir')?.addEventListener('click', async () => {
+    const r = await desk.pickMusicDir();
+    if (r?.ok && r.dir) {
+      root.querySelector('#winMusicDirText')?.replaceChildren(r.dir);
+      toastSuccess('音乐目录已更新（不会移动已有文件，卸载不会删除）');
+    }
+  });
+  root.querySelector('#btnOpenMusicDir')?.addEventListener('click', () => desk.openFolder('music'));
+  root.querySelector('#btnOpenCfgDir')?.addEventListener('click', () => desk.openFolder('config'));
+  root.querySelector('#btnOpenDataDir')?.addEventListener('click', () => desk.openFolder('data'));
+}
+
+function winAboutUpdateHTML() {
+  return `
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">Windows 更新检查</div>
+            <div class="setting-row__desc" id="winUpdateHint">桌面预览版独立检查更新；下载与安装由你在浏览器中手动完成</div>
+          </div>
+          <div class="setting-row__control" style="display:flex;gap:8px">
+            <button class="btn btn--outline btn--sm" id="btnWinCheckUpdate">检查更新</button>
+            <button class="btn btn--text btn--sm" id="btnOpenWinReleases">Releases 页面</button>
+          </div>
+        </div>`;
+}
+
+async function initWindowsAbout(root) {
+  const desk = window.bmfmDesktop;
+  if (!desk) return;
+  root.querySelector('#btnGitHub')?.addEventListener('click', (e) => {
+    e.preventDefault();
+    void desk.openExternalUrl('https://github.com/90dzdbm/BMFreeMusic');
+  });
+  try {
+    const caps = await desk.getCapabilities();
+    const el = root.querySelector('#cfgPath2');
+    if (el && caps?.paths?.state) el.textContent = caps.paths.state;
+  } catch { /* noop */ }
+  root.querySelector('#btnOpenWinReleases')?.addEventListener('click', () => {
+    void desk.openExternalUrl('https://github.com/90dzdbm/BMFreeMusic/releases');
+  });
+  root.querySelector('#btnWinCheckUpdate')?.addEventListener('click', async () => {
+    const hint = root.querySelector('#winUpdateHint');
+    if (hint) hint.textContent = '正在检查更新…';
+    try {
+      const r = await desk.checkUpdate();
+      if (hint) hint.textContent = r?.ok
+        ? (r.hasUpdate ? '发现新版本 ' + r.latest + '（当前 ' + r.current + '）' : '当前已是最新桌面版（' + r.current + '）')
+        : ('检查失败：' + (r?.error || '网络异常'));
+      openDialog({
+        title: r?.hasUpdate ? '发现新版本 ' + r.latest : 'Windows 更新检查',
+        bodyHTML: '<div style="font-size:13.5px;line-height:1.7"><p>当前版本：' + esc(r?.current || '') + '</p><p>最新版本：' + esc(r?.latest || '') + '</p><p style="margin-top:8px">' + esc(r?.notes || r?.error || '暂无更新说明') + '</p><p style="margin-top:8px;color:var(--on-surface-muted);font-size:12px">安装新版将直接覆盖旧版，你的歌单、喜欢与账号凭证均保留。</p></div>',
+        actions: [
+          { label: '关闭' },
+          {
+            label: '在浏览器打开下载页', primary: true,
+            onClick: () => { void desk.openExternalUrl(r?.releaseUrl || 'https://github.com/90dzdbm/BMFreeMusic/releases'); },
+          },
+        ],
+      });
+    } catch (e) {
+      if (hint) hint.textContent = '检查失败：' + e.message;
+      toastError('检查更新失败：' + e.message);
+    }
+  });
+}
+
 async function renderData(root) {
   const s = store.settings;
 
@@ -1003,6 +1138,8 @@ async function renderData(root) {
         </div>
       </div>
 
+      ${isWindowsDesktop() ? winDesktopSettingsHTML() : ''}
+
       <div class="settings-group">
         <div class="settings-group__head">配置文件</div>
         <div class="setting-row setting-row--stack">
@@ -1016,10 +1153,16 @@ async function renderData(root) {
 
   bindBack(root);
 
-  root.querySelector('#btnExport')?.addEventListener('click', () => {
+  root.querySelector('#btnExport')?.addEventListener('click', async () => {
     try {
-      const res = download(`BMFreeMusic-backup-${new Date().toISOString().slice(0, 10)}.json`,
-        JSON.stringify(store.exportData(), null, 2));
+      const name = `BMFreeMusic-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      if (isWindowsDesktop() && window.bmfmDesktop?.exportBackup) {
+        const raw = sanitizeWindowsBackup(store.exportData()).data;
+        const r = await window.bmfmDesktop.exportBackup(JSON.stringify(raw, null, 2), name);
+        if (r === 'saved') toastSuccess('备份已保存到指定位置');
+        return;
+      }
+      const res = download(name, JSON.stringify(store.exportData(), null, 2));
       toastSuccess(res?.path ? `备份已保存到 ${res.path}` : '备份已下载');
     } catch (e) {
       toastError(`导出失败：${e.message}`, { duration: 4500 });
@@ -1027,6 +1170,16 @@ async function renderData(root) {
   });
 
   const pickBackupFile = (mode) => {
+    if (isWindowsDesktop() && window.bmfmDesktop?.importBackup) {
+      void (async () => {
+        try {
+          const r = await window.bmfmDesktop.importBackup();
+          if (!r?.ok || !r.text) { if (r && !r.cancelled) toastError(r.error || '读取备份失败'); return; }
+          handleBackupData(JSON.parse(r.text), (r.name || '').replace(/\.json$/i, ''), mode, root);
+        } catch (e) { toastError('导入失败：' + e.message); }
+      })();
+      return;
+    }
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = '.json,application/json';
@@ -1047,6 +1200,7 @@ async function renderData(root) {
 
   root.querySelector('#btnImport')?.addEventListener('click', () => pickBackupFile('merge'));
   root.querySelector('#btnImportFull')?.addEventListener('click', () => pickBackupFile('full'));
+  if (isWindowsDesktop()) void initWindowsDataSettings(root);
 
   root.querySelector('#btnClearRecent')?.addEventListener('click', async () => {
     const ok = await confirmDialog({ title: '清空最近播放？', desc: '只清除播放记录', okLabel: '清空', danger: true });
@@ -1068,6 +1222,13 @@ async function renderData(root) {
 
 /** 处理选中的备份文件：区分单歌单 / 无效格式 / 真备份，并在写入前列出变化 */
 function handleBackupData(data, baseName, mode, root) {
+  let cleanSkippedNote = '';
+  if (isWindowsDesktop()) {
+    const s = sanitizeWindowsBackup(data);
+    data = s.data;
+    const skippedSrc = (s.report?.skippedSources || []).length;
+    if (skippedSrc) cleanSkippedNote = '（已按桌面能力剔除 ' + skippedSrc + ' 个未接入聚合音源设置）';
+  }
   let info;
   try {
     info = store.inspectImport(data);
@@ -1108,6 +1269,14 @@ function handleBackupData(data, baseName, mode, root) {
 
   const cur = store.state;
   const full = info.fullState;
+  const fr = info.fieldReport || { valid: [], invalid: [], missing: [] };
+  // 部分有效文件：明确列出格式损坏与未包含的字段，并优先推荐合并（合并按钮作为主按钮，完整恢复加醒目警告）
+  const fieldWarn = (fr.invalid.length || fr.missing.length) ? `
+    <div style="margin-bottom:10px;padding:10px 12px;border-radius:12px;background:var(--surface-2);font-size:12.5px;line-height:1.6;border:1px solid var(--outline-variant)">
+      <strong>文件只有部分字段有效，建议优先使用「合并导入」保护现有数据。</strong>
+      ${fr.invalid.length ? `<div style="color:var(--error);margin-top:4px">格式不正确（已忽略）：${fr.invalid.join('、')}</div>` : ''}
+      ${fr.missing.length ? `<div style="color:var(--on-surface-muted);margin-top:2px">未包含（完整恢复会重置为默认值）：${fr.missing.join('、')}</div>` : ''}
+    </div>` : '';
   const row = (label, a, b) => `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--outline-variant)"><span>${label}</span><span>${a} → <strong>${b}</strong></span></div>`;
   const mergeBody = `
     <p style="margin-bottom:8px;font-size:14px">合并模式会保留现有数据，把备份里的新内容加进来（自动去重）：</p>
@@ -1128,22 +1297,35 @@ function handleBackupData(data, baseName, mode, root) {
     ${row('喜欢曲目', cur.liked.length, (full.liked || []).length)}
     ${row('最近播放', cur.recent.length, (full.recent || []).length)}
     ${row('队列曲目', cur.queue.length, (full.queue || []).length)}
-    <p style="margin-top:8px;font-size:12px;color:var(--on-surface-muted)">以上数字已与实际恢复结果一致（按歌单 ID 去重、喜欢按曲目去重，队列索引已校验）${skipNotes.length ? `：${skipNotes.join('、')}` : ''}。设置、外观、账号凭证也会整体替换为备份文件中的值。</p>`;
+    <p style="margin-top:8px;font-size:12px;color:var(--on-surface-muted)">以上数字已与实际恢复结果一致（按歌单 ID 去重、喜欢按曲目去重，队列索引已校验）${skipNotes.length ? `：${skipNotes.join('、')}` : ''}。设置、外观、账号凭证也会整体替换为备份文件中的值。恢复完成后播放器会暂停到恢复位置的曲目，按播放键再继续，不会自动出声。${cleanSkippedNote}</p>`;
 
   openDialog({
-    title: mode === 'full' ? '确认完整恢复？' : '确认导入方式',
+    title: mode === 'full' && !fr.invalid.length ? '确认完整恢复？' : '确认导入方式',
     desc: `文件歌单 ${Array.isArray(data.playlists) ? data.playlists.length : 0} 个、喜欢 ${Array.isArray(data.liked) ? data.liked.length : 0} 首`,
-    bodyHTML: `<div style="max-width:460px">${mergeBody}<hr style="margin:12px 0;border:none;border-top:1px solid var(--outline-variant)">${fullBody}</div>`,
+    bodyHTML: `<div style="max-width:460px">${fieldWarn}${mergeBody}<hr style="margin:12px 0;border:none;border-top:1px solid var(--outline-variant)">${fullBody}</div>`,
     actions: [
       { label: '取消' },
       {
         label: '完整恢复（覆盖）',
-        onClick: () => {
+        onClick: async () => {
+          let snapTaken = false;
           try {
+            if (isWindowsDesktop() && window.bmfmDesktop?.createRollbackSnapshot) {
+              await window.bmfmDesktop.createRollbackSnapshot('pre-full-restore');
+              snapTaken = true;
+            }
             store.importData(data, { merge: false });
+            if (window.__BMFM_WINDOWS_STORE__?.flush) await window.__BMFM_WINDOWS_STORE__.flush();
+            else if (window.bmfmDesktop?.flushState) await window.bmfmDesktop.flushState();
             toastSuccess('已按备份完整恢复数据');
             renderData(root);
           } catch (err) {
+            if (snapTaken && window.bmfmDesktop?.rollbackImport) {
+              try {
+                const rb = await window.bmfmDesktop.rollbackImport();
+                if (rb?.ok) { toast('已自动回滚到导入前状态'); setTimeout(() => location.reload(), 600); return; }
+              } catch { /* noop */ }
+            }
             toastError(`恢复失败：${err.message}`);
           }
         },
@@ -1151,12 +1333,25 @@ function handleBackupData(data, baseName, mode, root) {
       {
         label: '合并导入',
         primary: true,
-        onClick: () => {
+        onClick: async () => {
+          let snapTaken = false;
           try {
+            if (isWindowsDesktop() && window.bmfmDesktop?.createRollbackSnapshot) {
+              await window.bmfmDesktop.createRollbackSnapshot('pre-merge-import');
+              snapTaken = true;
+            }
             store.importData(data, { merge: true });
+            if (window.__BMFM_WINDOWS_STORE__?.flush) await window.__BMFM_WINDOWS_STORE__.flush();
+            else if (window.bmfmDesktop?.flushState) await window.bmfmDesktop.flushState();
             toastSuccess(`合并完成：新增歌单 ${info.counts.playlistsAdded} 个、喜欢 ${info.counts.likedAdded} 首`);
             renderData(root);
           } catch (err) {
+            if (snapTaken && window.bmfmDesktop?.rollbackImport) {
+              try {
+                const rb = await window.bmfmDesktop.rollbackImport();
+                if (rb?.ok) { toast('已自动回滚到导入前状态'); setTimeout(() => location.reload(), 600); return; }
+              } catch { /* noop */ }
+            }
             toastError(`导入失败：${err.message}`);
           }
         },
@@ -1178,7 +1373,7 @@ async function renderAbout(root) {
           <div class="about-card" style="border:none;padding:0;width:100%">
             <img src="./assets/icon-192.png" alt="" style="border-radius:14px;box-shadow:var(--shadow-1)">
             <div style="flex:1;min-width:0">
-              <div style="font:var(--text-h3);margin-bottom:4px">BM Free Music <span style="color:var(--on-surface-muted);font-weight:400;font-size:13px">v2.1.0</span></div>
+              <div style="font:var(--text-h3);margin-bottom:4px">BM Free Music <span style="color:var(--on-surface-muted);font-weight:400;font-size:13px">${aboutVersionLabel()}</span></div>
               <p style="color:var(--on-surface-muted);font-size:13px;line-height:1.7">
                 多平台聚合音乐播放器 · Apple HIG 设计语言
               </p>
@@ -1206,16 +1401,18 @@ async function renderAbout(root) {
         <div class="setting-row setting-row--stack">
           <div class="setting-row__text">
             <div class="setting-row__title">配置文件位置</div>
-            <div class="setting-row__desc">优先保存在「手机存储 / BMFreeMusic /」，放不下会自动换到其它统一路径</div>
+            <div class="setting-row__desc">${isWindowsDesktop() ? '保存在系统用户数据目录：state.json 与 accounts.json 分开原子写入，并保留上一份良好备份 state.last-good.json' : '优先保存在「手机存储 / BMFreeMusic /」，放不下会自动换到其它统一路径'}</div>
           </div>
           <div class="setting-row__control">
             <span class="setting-row__desc" id="cfgPath2">${esc(window.BMFMAndroid?.configPath?.() || '本机内部存储')}</span>
           </div>
         </div>
+        ${isWindowsDesktop() ? winAboutUpdateHTML() : ''}
       </div>
     </div>`;
 
   bindBack(root);
+  if (isWindowsDesktop()) void initWindowsAbout(root);
 
   const statusEl = root.querySelector('#proxyStatus');
   const check = async () => {

@@ -138,6 +138,7 @@ export function openNowPlaying() {
     finalized: false,
     expanded: false,
     follow: 'follow',          // 'follow' | 'manual' | 'jump'
+    lyricHolding: false,       // 手指/指针仍按在歌词区：按住期间绝不启动恢复跟随倒计时
     manualTimer: 0,
     triTimer: 0,
     triBase: -1,
@@ -396,6 +397,7 @@ function bind(s) {
   on(s.q('#npBackToLine'), 'click', (e) => {
     e.stopPropagation();
     const idx = player.currentLyricIndex();
+    s.lyricHolding = false;
     resetFollow(s);
     s.lastIdx = idx;
     if (idx >= 0) { paintActive(s, idx); centerLine(s, idx, { smooth: !animOff(), dur: 240 }); }
@@ -411,6 +413,7 @@ function bind(s) {
       const lines = player.lyric?.lines || [];
       if (Number.isInteger(i) && lines[i]) {
         s.follow = 'jump';
+        s.lyricHolding = false;
         stopManualTimer(s);
         hideBackToLine(s);
         cancelScrollAnim(s);
@@ -429,21 +432,27 @@ function bind(s) {
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleLyrics(); }
   });
 
-  // 手动浏览歌词：触摸 / 滚轮 / 按下立即中断自动滚动并进入 manual
-  const enterManual = () => enterManualReading(s);
-  on(box, 'wheel', enterManual, { passive: true });
-  on(box, 'touchstart', enterManual, { passive: true });
+  // 手动浏览歌词：触摸 / 滚轮 / 按下立即中断自动滚动并进入 manual；按住期间不计阅读宽限期
+  const enterManual = (hold) => enterManualReading(s, { hold });
+  on(box, 'wheel', () => enterManual(false), { passive: true });
+  on(box, 'touchstart', () => enterManual(true), { passive: true });
   on(box, 'pointerdown', (e) => {
     // 点跳转按钮交给 click 处理 jump；其余按下都先让出滚动控制
-    if (!e.target.closest('.np-lyric-jump')) enterManual();
+    if (!e.target.closest('.np-lyric-jump')) enterManual(true);
   });
+  // 抬手 / 手势取消（在窗口级监听，防止手指滑出歌词区后漏掉松开事件）后才开始 2.5s 阅读宽限期
+  for (const ev of ['pointerup', 'pointercancel', 'touchend', 'touchcancel']) {
+    on(window, ev, () => endManualHold(s), { passive: true });
+  }
+  on(window, 'blur', () => { s.lyricHolding = false; endManualHold(s); });
   on(box, 'scroll', () => onLyricScroll(s), { passive: true });
 
   on(s.q('#npArt'), 'click', () => { if (s.expanded) toggleLyrics(); });
 
   on(document, 'visibilitychange', () => {
-    if (document.hidden || document.visibilityState === 'hidden') {
+    if (document.hidden || document.visibilityState === 'hidden' || (typeof window !== 'undefined' && window.__BMFM_UI_HIDDEN__)) {
       cancelScrollAnim(s);
+      s.lyricHolding = false;
       stopManualTimer(s);
       for (const id of s.rafs) s.cancelFrame(id);
       s.rafs.clear();
@@ -456,6 +465,25 @@ function bind(s) {
         if (idx >= 0) centerLine(s, idx, { smooth: false });
       }
     }
+  });
+  on(window, 'bmfm:window-hidden', () => {
+    cancelScrollAnim(s);
+    s.lyricHolding = false;
+    stopManualTimer(s);
+    for (const id of s.rafs) s.cancelFrame(id);
+    s.rafs.clear();
+  });
+  on(window, 'bmfm:window-restored', () => {
+    if (s.closed) return;
+    // 托盘恢复：立即对齐进度、当前句高亮与非动画居中（不依赖 rAF 恢复帧）
+    if (s.expanded && s.lineEls?.length) {
+      cacheLineCenters(s);
+      const idx = player.currentLyricIndex();
+      s.lastIdx = idx;
+      paintActive(s, idx);
+      if (idx >= 0) centerLine(s, idx, { smooth: false });
+    }
+    renderProgress(s, readCurrentProgress());
   });
 
   const onResize = () => {
@@ -474,7 +502,7 @@ function bind(s) {
 
   // 共享进度插值循环（关闭时 off 立即取消订阅）
   s.offs.push(onProgressFrame((p) => {
-    if (!s.closed) renderProgress(s, p);
+    if (!s.closed && !(typeof window !== 'undefined' && window.__BMFM_UI_HIDDEN__)) renderProgress(s, p);
   }));
 
   // 进度条拖动：拖动中冻结所有播放事件对 value/时间文字/--val 的写入，input 三者同步，松手只提交一次
@@ -499,7 +527,7 @@ function bind(s) {
 
   s.offs.push(player.on('track', (t) => syncTrack(s, t)));
   s.offs.push(player.on('state', (st) => { syncState(s, st); if (!s.closed) onProgressFrameTick(s, true); }));
-  s.offs.push(player.on('time', () => onTime(s)));
+  s.offs.push(player.on('time', () => { if (!(typeof window !== 'undefined' && window.__BMFM_UI_HIDDEN__)) onTime(s); }));
   s.offs.push(player.on('lyric', (lyr) => { if (!s.closed) { renderLyric(s, lyr); } }));
   s.offs.push(player.on('volume', () => syncVolume(s)));
   s.offs.push(player.on('seek', onSeek));
@@ -602,6 +630,7 @@ function toggleLyrics() {
   const box = s.q('#npLyrics');
   box?.classList.toggle('is-window', !s.expanded);
   if (!s.expanded) {
+    s.lyricHolding = false;
     stopManualTimer(s);
     hideBackToLine(s);
   }
@@ -796,6 +825,7 @@ function paintActive(s, idx) {
 }
 
 function centerLine(s, idx, { smooth = true, dur = 240 } = {}) {
+  if (typeof window !== 'undefined' && window.__BMFM_UI_HIDDEN__) return;
   const box = s.q('#npLyrics');
   if (!box || !s.expanded) return;
   const el = s.lineEls[idx];
@@ -808,6 +838,11 @@ function centerLine(s, idx, { smooth = true, dur = 240 } = {}) {
   target = Math.max(0, Math.min(maxTop, target));
 
   cancelScrollAnim(s);
+  // 跨段跳转（距离超过约 4 屏）直接定位，避免长距离高速扫屏
+  if (Math.abs(target - box.scrollTop) > Math.max(1, box.clientHeight) * 4) {
+    box.scrollTop = target;
+    return;
+  }
   if (!smooth || dur <= 0 || animOff()) {
     box.scrollTop = target;
     return;
@@ -882,8 +917,8 @@ function onLyricScroll(s) {
   s.centerTimer = s.timer(() => {
     s.centerTimer = 0;
     if (s.closed || !s.expanded) return;
-    // 手动浏览惯性期间持续续期 manual，避免惯性刚停就自动抢回
-    if (s.follow === 'manual') scheduleManualExpiry(s);
+    // 松开手指后的惯性滚动期间续期 manual；手指仍按住时不排任何恢复计时
+    if (s.follow === 'manual' && !s.lyricHolding) scheduleManualExpiry(s);
     if (s.autoScrolling) return;
     detectCenter(s);
   }, 140);
@@ -919,20 +954,32 @@ function detectCenter(s) {
 
 /* ------------------------- 手动阅读跟随状态机 ------------------------- */
 
-function enterManualReading(s) {
+function enterManualReading(s, { hold = false } = {}) {
   if (!s.expanded || s.closed) return;
   cancelScrollAnim(s); // 任何 wheel/touchstart/pointerdown 立刻停自动滚动
+  if (hold) s.lyricHolding = true;
   s.follow = 'manual';
-  scheduleManualExpiry(s);
   showBackToLine(s);
+  // 按住时不排倒计时（停止旧计时，等松手 endManualHold 后再开始 2.5s 宽限期）
+  if (s.lyricHolding) stopManualTimer(s);
+  else scheduleManualExpiry(s);
+}
+
+function endManualHold(s) {
+  if (!s || !s.lyricHolding) return;
+  s.lyricHolding = false;
+  if (!s.closed && s.expanded && s.follow === 'manual') scheduleManualExpiry(s);
 }
 
 function scheduleManualExpiry(s) {
   stopManualTimer(s);
+  if (s.closed || s.follow !== 'manual' || s.lyricHolding) return;
+  if (typeof document !== 'undefined' && (document.hidden || document.visibilityState === 'hidden')) return;
   s.manualTimer = s.timer(() => {
     s.manualTimer = 0;
-    if (s.closed || s.follow !== 'manual') return;
-    // 2.5s 无手动滚动 → 恢复跟随并回到当前句
+    // 回调执行时再次复查：手指仍按住、页隐藏或已切换状态都不允许抢滚
+    if (s.closed || s.follow !== 'manual' || s.lyricHolding) return;
+    if (typeof document !== 'undefined' && (document.hidden || document.visibilityState === 'hidden')) return;
     resetFollow(s);
     const idx = player.currentLyricIndex();
     s.lastIdx = idx;
@@ -948,6 +995,7 @@ function stopManualTimer(s) {
 }
 
 function resetFollow(s) {
+  s.lyricHolding = false;
   stopManualTimer(s);
   hideBackToLine(s);
   s.follow = 'follow';

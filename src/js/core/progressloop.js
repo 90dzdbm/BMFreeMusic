@@ -55,6 +55,7 @@ function shouldLoop() {
   return subs.size > 0
     && !dragDepth
     && !buffering
+    && !(typeof window !== 'undefined' && window.__BMFM_UI_HIDDEN__)
     && player.state === 'playing'
     && !player.audio.paused
     && (typeof document === 'undefined' || document.visibilityState !== 'hidden');
@@ -170,6 +171,7 @@ export function bindSeekSlider(slider, handlers = {}) {
   slider.addEventListener('pointerup', onCommit);
   slider.addEventListener('touchend', onCommit);
   slider.addEventListener('pointercancel', onCancel);
+  slider.addEventListener('touchcancel', onCancel);
   slider.addEventListener('lostpointercapture', onCancel);
   slider.addEventListener('blur', onCancel);
 
@@ -180,8 +182,9 @@ export function bindSeekSlider(slider, handlers = {}) {
     slider.removeEventListener('input', onInput);
     slider.removeEventListener('change', onCommit);
     slider.removeEventListener('pointerup', onCommit);
-    slider.removeEventListener('touchend', onCommit);
-    slider.removeEventListener('pointercancel', onCancel);
+  slider.removeEventListener('touchend', onCommit);
+  slider.removeEventListener('pointercancel', onCancel);
+  slider.removeEventListener('touchcancel', onCancel);
     slider.removeEventListener('lostpointercapture', onCancel);
     slider.removeEventListener('blur', onCancel);
   };

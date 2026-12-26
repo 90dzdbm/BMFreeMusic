@@ -19,6 +19,7 @@ class Player {
     this._resolveToken = 0;
     this._autoplayToken = 0;        // pause()/reset() 递增，阻止正在加载的曲目加载完后又自动播放
     this._userPaused = false;       // 用户明确点击暂停后，在解析、重试、换源期间都保持静音暂停
+    this._playSeq = 0;              // 每次 play() 请求递增，过期 promise 的结果一律丢弃
     this._recordedToken = -1;       // 每次加载只在第一次真正开始播放时记录一次历史
     this._autoSkipCount = 0;
     this._recoverToken = -1;
@@ -26,6 +27,73 @@ class Player {
     this._waitingGesture = false;   // 自动播放被拦，等待用户手势
     this._bindAudio();
     this._restoreVolume();
+    // 数据恢复/合并写入队列后同步播放器本体（保留暂停/合并保留原队列时绝不打断当前播放）
+    this._offImportApplied = store.on('importapplied', (info) => {
+      try { this._onImportApplied(info); } catch (e) { console.error('[player] importapplied', e); }
+    });
+  }
+
+  /** 导入完成后让播放器与 store 同步（默认暂停，不自动出声，不记播放次数） */
+  _onImportApplied(info) {
+    if (!info || info.merge) {
+      // 合并导入：保留原队列时不打断播放；仅在本机原本没有正在播放内容而队列被补上时预载当前位置（保持暂停）
+      if (!info || !info.queueChanged || this.current || !this.audio.paused) return;
+      const q = store.state.queue || [];
+      const idx = store.state.queueIndex;
+      this._userPaused = true;
+      if (q.length && Number.isInteger(idx) && idx >= 0 && idx < q.length) {
+        return this._load(q[idx], { autoplay: false }).catch(() => {});
+      }
+      return;
+    }
+    return this.applyRestoredQueue();
+  }
+
+  /**
+   * 完整恢复后的播放器同步：
+   * - 递增 _resolveToken/_autoplayToken/_playSeq，取消一切在途解析、歌词翻译、play() 结果和自动重试；
+   * - 停掉旧 audio，应用新音量与静音设置，清空旧曲目/歌词/进度再加载恢复位置曲目；
+   * - 保持暂停（用户按播放才从恢复位置出声，恢复动作本身不计播放次数）；
+   * - 非空与空队列都不会让旧请求回写；重复曲目靠索引定位不靠 ID。
+   */
+  applyRestoredQueue() {
+    this._userPaused = true;
+    this._autoplayToken++;
+    this._resolveToken++;
+    this._playSeq++;
+    this._recoverToken = -1;
+    this._waitingGesture = false;
+    this._autoSkipCount = 0;
+    this._sessionFailed.clear();
+    this._clearAudio();
+    this._restoreVolume();
+    this.emit('volume', this.audio.muted ? 0 : this.audio.volume);
+
+    const s = store.settings || {};
+    const q = Array.isArray(store.state.queue) ? store.state.queue : [];
+    const idx = store.state.queueIndex;
+    this.emit('queueindex', idx);
+    this.emit('repeat', s.repeat || 'off');
+
+    if (q.length && Number.isInteger(idx) && idx >= 0 && idx < q.length) {
+      return this._load(q[idx], { autoplay: false }).catch(() => {});
+    }
+    // 空队列（或无有效索引）：彻底清空播放器
+    this._recordedToken = -1;
+    this.current = null;
+    this.lyric = { lines: [], raw: '', tlyric: '' };
+    this.state = 'idle';
+    this.emit('track', null);
+    this.emit('state', 'idle');
+    this.emit('lyric', this.lyric);
+    this.emit('time', { current: 0, duration: 0 });
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.metadata = null;
+        navigator.mediaSession.playbackState = 'none';
+      } catch { /* noop */ }
+    }
+    return Promise.resolve();
   }
 
   /* ---------------- 事件 ---------------- */
@@ -52,6 +120,11 @@ class Player {
     const a = this.audio;
 
     a.addEventListener('play', () => {
+      // 用户已经明确暂停时，迟到的 play() 不得再把播放器拉回 playing
+      if (this._userPaused) {
+        try { a.pause(); } catch { /* noop */ }
+        return;
+      }
       this.state = 'playing';
       this.emit('state', this.state);
       this._recordPlayOnce(this._resolveToken);
@@ -214,16 +287,14 @@ class Player {
     this.audio.load();
 
     if (stillWantsPlay()) {
-      try {
-        await this.audio.play();
-      } catch (e) {
-        if (token !== this._resolveToken) return;
-        this._markBlocked(track, e);
-        return;
-      }
-      if (token !== this._resolveToken) return;
+      const r = await this._playAudio(track, token);
+      if (r.stale || !r.ok) return;
       if (!stillWantsPlay()) {
         try { this.audio.pause(); } catch { /* noop */ }
+        if (token === this._resolveToken) {
+          this.state = 'paused';
+          this.emit('state', 'paused');
+        }
         return;
       }
       this._recordPlayOnce(token);
@@ -269,8 +340,12 @@ class Player {
         }
         return;
       }
-      await this.audio.play();
-      if (token !== this._resolveToken) return;
+      const r = await this._playAudio(track, token);
+      if (r.stale) return;
+      if (!r.ok) {
+        if (r.blocked) return; // 真自动播放拦截已由 _markBlocked 进入等待手势状态
+        throw r.error || new Error('播放失败');
+      }
       if (!canAutoPlay()) {
         this.audio.pause();
         return;
@@ -394,11 +469,7 @@ class Player {
     if (this.audio.paused) {
       this._waitingGesture = false;
       this._autoplayToken++;
-      try {
-        await this.audio.play();
-      } catch (e) {
-        this._markBlocked(this.current, e);
-      }
+      await this._playAudio(this.current, this._resolveToken);
     } else {
       this.pause();
     }
@@ -407,12 +478,14 @@ class Player {
   pause() {
     this._userPaused = true;
     this._autoplayToken++;
+    this._playSeq++;
     this._waitingGesture = false;
     this.audio.pause();
     if (this.state === 'loading') {
       this.state = 'paused';
       this.emit('state', this.state);
     }
+    this._updateMediaSession();
   }
 
   /** 停止播放并彻底清空当前曲目（清空队列时调用，使未完成的加载立即失效） */
@@ -420,6 +493,7 @@ class Player {
     this._userPaused = false;
     this._resolveToken++;
     this._autoplayToken++;
+    this._playSeq++;
     this._waitingGesture = false;
     this._clearAudio();
     this.current = null;
@@ -472,12 +546,39 @@ class Player {
     if (!this.current) return this.toggle();
     if (this.state === 'error' || !this.audio.getAttribute('src')) return this._load(this.current);
     this._waitingGesture = false;
+    await this._playAudio(this.current, this._resolveToken);
+  }
+
+  /**
+   * 统一执行 audio.play() 并按结果分类：
+   * - stale（期间切歌/暂停/恢复数据/更新请求）：成功或失败一律丢弃，绝不改 state、绝不动新曲目、绝不碰 _waitingGesture；
+   * - 当前请求且为 NotAllowedError：才是自动播放拦截，进入 _markBlocked（blocked = true，等待用户手势）；
+   * - 其它当前错误（如 AbortError / 网络或解码失败）：只恢复一致的 paused 状态，不进入手势拦截也不弹授权提示。
+   */
+  async _playAudio(track, token = this._resolveToken) {
+    const seq = ++this._playSeq;
+    const isStale = () => seq !== this._playSeq || token !== this._resolveToken || this.current !== track;
     try {
       await this.audio.play();
+      if (isStale()) return { ok: false, stale: true };
+      this._waitingGesture = false;
       this.state = 'playing';
-      this.emit('state', this.state);
+      this.emit('state', 'playing');
+      this._updateMediaSession();
+      return { ok: true };
     } catch (e) {
-      this._markBlocked(this.current, e);
+      if (isStale()) return { ok: false, stale: true };
+      if (e && e.name === 'NotAllowedError') {
+        this._markBlocked(track, e);
+        return { ok: false, blocked: true, error: e };
+      }
+      this._waitingGesture = false;
+      if (this.state !== 'error') {
+        this.state = 'paused';
+        this.emit('state', 'paused');
+      }
+      this._updateMediaSession();
+      return { ok: false, error: e };
     }
   }
 
@@ -644,7 +745,13 @@ class Player {
 
   /* ---------------- MediaSession ---------------- */
   _updateMediaSession() {
-    if (!('mediaSession' in navigator) || !this.current) return;
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    try {
+      navigator.mediaSession.playbackState = !this.current
+        ? 'none'
+        : (this.state === 'playing' && !this.audio.paused ? 'playing' : 'paused');
+    } catch { /* noop */ }
+    if (!this.current) return;
     const t = this.current;
     const artwork = t.cover ? [{ src: t.cover, sizes: '512x512', type: 'image/jpeg' }] : [];
     try {

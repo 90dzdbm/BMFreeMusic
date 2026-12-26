@@ -8,7 +8,7 @@ import { player } from './core/player.js';
 import { hydrateIcons, icon, setIcon } from './ui/icons.js';
 import { toast, toastSuccess, toastError, toastInfo } from './ui/toast.js';
 import {
-  lists, getList, openMenu, openDialog, closeDialog,
+  lists, getList, openMenu, openDialog, closeDialog, closeMenu,
   coverOf, placeholderCover, trackRowHTML,
 } from './ui/components.js';
 import { esc, fmtTime, uid } from './core/util.js';
@@ -20,6 +20,8 @@ import { initUpdateCheck } from './api/update.js';
 import { verifyAccount } from './views/accounts.js';
 import { taskbar } from './ui/taskbar.js';
 import { deskLyrics } from './ui/desklyrics.js';
+import { isWindowsDesktop } from './platform/detect.js';
+import { startWindowsDownload } from './platform/windows-ui.js';
 import { isHideable, onPlayfailChange } from './core/playfail.js';
 import {
   bindSeekSlider, onProgressFrame, isSeekDragging, readAudioProgress, setProgressFill, isReducedMotion,
@@ -497,6 +499,18 @@ function initPlaybar() {
   // 队列抽屉
   renderQueue();
   store.on('queue', renderQueue);
+  // 完整恢复/合并导入后同步音量滑块、静音图标、循环与随机按钮（播放列表与播放条由 player 事件负责）
+  store.on('importapplied', () => {
+    const st = store.settings || {};
+    const v = st.muted ? 0 : Math.round(Math.min(1, Math.max(0, st.volume ?? 0.8)) * 100);
+    volume.value = String(v);
+    volume.style.setProperty('--val', `${v}%`);
+    setIcon(btnMute.querySelector('svg'), (st.muted || v === 0) ? 'mute' : 'volume');
+    btnShuffle.classList.toggle('is-on', !!st.shuffle);
+    btnRepeat.classList.toggle('is-on', (st.repeat || 'off') !== 'off');
+    setIcon(btnRepeat.querySelector('svg'), st.repeat === 'one' ? 'repeat_one' : 'repeat');
+    renderQueue();
+  });
 }
 
 /* ==========================================================================
@@ -643,6 +657,7 @@ function initListInteraction() {
     }
 
     // 点击行 → 播放
+    if (isWindowsDesktop()) return; // Windows 桌面：单击选中、双击播放（由 windows-ui.js 处理）
     if (trackList.length) {
       await player.playList(trackList, index);
     }
@@ -654,6 +669,10 @@ function initListInteraction() {
   // 键盘可达
   document.getElementById('view').addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (isWindowsDesktop() && (e.key === ' ' || e.key === 'Enter') && !e.target.closest('.track:focus, .track[data-kbd-focus="1"]')) {
+      // 桌面端 Space 保留为播放/暂停快捷键，仅当明确聚焦到行内时 Enter 播放
+      if (e.key === ' ' || document.activeElement !== e.target) return;
+    }
     const row = e.target.closest('.track');
     if (!row) return;
     e.preventDefault();
@@ -681,10 +700,16 @@ async function downloadTrack(track) {
     const res = await resolveTrack(track, { allowFallback: true });
     const url = res.rawUrl || res.url;
     if (!url || url.startsWith('blob:')) throw new Error('该曲目没有可直接下载的地址');
+    if (url.startsWith('/api/local')) throw new Error('该曲目已经是本地文件');
 
     const extMatch = url.match(/\.(flac|m4a|wav)(\?|$)/i);
     const ext = extMatch ? extMatch[1].toLowerCase() : 'mp3';
     const filename = `${safeFilename(track.name)} - ${safeFilename(track.artist)}.${ext}`;
+
+    if (isWindowsDesktop() || window.bmfmDesktop?.startDownload) {
+      await startWindowsDownload(track, url, filename);
+      return;
+    }
 
     if (window.BMFMAndroid?.download) {
       const bridge = window.BMFMAndroid;
@@ -1000,6 +1025,9 @@ function initHotkeys() {
     const tag = (e.target.tagName || '').toLowerCase();
     const editable = tag === 'input' || tag === 'textarea' || e.target.isContentEditable;
 
+    // 输入法组合输入期间不触发单字母快捷键（尤其 Enter / Space）
+    if (e.isComposing || e.keyCode === 229) return;
+
     // Ctrl/⌘ + K 聚焦搜索
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
@@ -1060,7 +1088,8 @@ function initHotkeys() {
         if (e.shiftKey) player.prev();
         break;
       case 'Escape':
-        if (npIsOpen()) closeNowPlaying();
+        if (document.querySelector('.menu')) closeMenu();
+        else if (npIsOpen()) closeNowPlaying();
         else toggleQueue(false);
         break;
       default:
@@ -1318,7 +1347,7 @@ function boot() {
   initHotkeys();
   initJobs();
   taskbar.init();
-  if (store.settings.deskLyrics) deskLyrics.enable();
+  if (store.settings.deskLyrics && !isWindowsDesktop()) deskLyrics.enable();
   reconcileDownloads();
   initBackBridge();
   initNotification();
