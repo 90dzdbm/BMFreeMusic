@@ -1,0 +1,2 @@
+5870e992f4dcb3433bc8700265bc51f1a885d73bf22e0900de9b202b7d03bbd3  BMFreeMusic-2.1.0.apk
+9b79db2b84aa4fcea61892d217b4361f62b87fe1d43ffaf94ecc6a9bcc0a1483  BMFreeMusic-2.1.0-source.zip

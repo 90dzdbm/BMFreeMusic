@@ -20,6 +20,7 @@ import { initUpdateCheck } from './api/update.js';
 import { verifyAccount } from './views/accounts.js';
 import { taskbar } from './ui/taskbar.js';
 import { deskLyrics } from './ui/desklyrics.js';
+import { failInfo, onPlayfailChange } from './core/playfail.js';
 
 import * as discoverView from './views/discover.js';
 import * as searchView from './views/search.js';
@@ -129,6 +130,7 @@ async function route() {
   }
 
   hydrateIcons(root);
+  applyHideFilter();
   if (direction) {
     const v = root.querySelector('.view');
     if (v) v.classList.add(direction);
@@ -305,8 +307,14 @@ function initPlaybar() {
     updateTrackBadge(track, false);
   });
 
-  player.on('fallback', ({ matched }) => {
-    if (matched) toastInfo(`已自动换源：${SOURCES[matched.source]?.short || matched.source}`);
+  player.on('fallback', ({ matched, lxName, via }) => {
+    if (lxName) toastInfo(`已由洛雪「${lxName}」解析播放`);
+    else if (matched) toastInfo(`已自动换源：${SOURCES[matched.source]?.short || matched.source}`);
+    else if (via?.source) toastInfo(`已自动换源：${SOURCES[via.source]?.short || via.source}`);
+  });
+
+  player.on('skipfailed', ({ from }) => {
+    toastInfo(`「${from?.name || '当前曲目'}」暂无可用音源，已自动切换下一首`, 3200);
   });
 
   player.on('trial', () => {
@@ -419,21 +427,32 @@ export function updateTrackBadge(track, failed, reason = '') {
   const selector = `.track[data-key="${(window.CSS && CSS.escape) ? CSS.escape(track.key) : track.key.replace(/"/g, '\\"')}"]`;
   document.querySelectorAll(selector).forEach((row) => {
     row.classList.toggle('is-unplayable', !!failed);
+    row.classList.toggle('is-filtered-out', !!failed && !!store.settings.hideUnplayable);
     const title = row.querySelector('.track__title');
     if (!title) return;
 
     let warn = title.querySelector('.track__warn');
     if (failed) {
+      const label = reason.startsWith('预检') ? '预检未通过' : '无法播放';
       if (!warn) {
         warn = document.createElement('span');
         warn.className = 'track__warn';
-        warn.innerHTML = `${icon('error', 'icon-xs')}无法播放`;
         title.appendChild(warn);
       }
+      warn.innerHTML = `${icon('error', 'icon-xs')}${label}`;
       warn.title = reason || '该音源无法播放';
     } else if (warn) {
       warn.remove();
     }
+  });
+}
+
+/** 把设置里的「隐藏无法播放」同步到当前页面所有曲目行 */
+export function applyHideFilter() {
+  const hide = !!store.settings.hideUnplayable;
+  document.querySelectorAll('.track[data-key]').forEach((row) => {
+    const f = failInfo({ key: row.dataset.key });
+    row.classList.toggle('is-filtered-out', hide && !!f);
   });
 }
 
@@ -1223,6 +1242,21 @@ function boot() {
   initNotification();
   initGestureResume();
 
+  // 预检/播放失败标记的实时联动：更新徽标并广播给搜索页刷新统计
+  let hideScheduled = false;
+  onPlayfailChange((track, failedNow, reason) => {
+    if (track) updateTrackBadge(track, failedNow, reason);
+    document.dispatchEvent(new CustomEvent('bmfm-playfail', { detail: { track, failed: failedNow, reason } }));
+    if (store.settings.hideUnplayable && !hideScheduled) {
+      hideScheduled = true;
+      requestAnimationFrame(() => { hideScheduled = false; applyHideFilter(); });
+    }
+  });
+  store.on('settings', () => {
+    applyHideFilter();
+    document.dispatchEvent(new CustomEvent('bmfm-settings'));
+  });
+
   window.addEventListener('hashchange', () => {
     document.dispatchEvent(new CustomEvent('route-change'));
     route();
@@ -1246,7 +1280,13 @@ function boot() {
   // 图片加载失败统一兜底（封面挂了不要撑坏布局）
   document.addEventListener('error', (e) => {
     const t = e.target;
-    if (t && t.tagName === 'IMG') t.classList.add('is-broken');
+    if (t && t.tagName === 'IMG') {
+      t.classList.add('is-broken');
+      if (!t.dataset.phDone && !String(t.src || '').startsWith('data:')) {
+        t.dataset.phDone = '1';
+        t.src = placeholderCover();
+      }
+    }
   }, true);
 
   if (!location.hash) location.hash = '#/discover';

@@ -10,16 +10,29 @@
 
 const failed = new Map(); // key -> { reason, at }
 const MAX = 600;
+const listeners = new Set();
+
+export function onPlayfailChange(fn) {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+
+function notify(track, failedNow, reason) {
+  for (const fn of listeners) {
+    try { fn(track, failedNow, reason); } catch { /* 监听器异常不影响主流程 */ }
+  }
+}
 
 export function markFailed(track, reason = '无法获取音频') {
   if (!track) return;
   if (failed.size > MAX) failed.clear();
   failed.set(track.key, { reason, at: Date.now() });
+  notify(track, true, reason);
 }
 
 export function clearFailed(track) {
   if (!track) return;
-  failed.delete(track.key);
+  if (failed.delete(track.key)) notify(track, false, '');
 }
 
 export function failInfo(track) {
@@ -37,4 +50,7 @@ export function failedCount() {
 
 export function resetAll() {
   failed.clear();
+  for (const fn of listeners) {
+    try { fn(null, false, ''); } catch { /* noop */ }
+  }
 }

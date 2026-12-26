@@ -22,10 +22,13 @@ import { toast, toastSuccess, toastError } from '../ui/toast.js';
 import { deskLyrics } from '../ui/desklyrics.js';
 import { importPlaylistJsonData } from './transfer.js';
 import { player } from '../core/player.js';
+import { LX_SOURCES, ALL_LX_SOURCE_IDS, DEFAULT_LX_SOURCES, LX_REPO_URL, resolveByLx } from '../api/lx.js';
+import { quickAudioCheck, SOURCE_IMPL } from '../api/sources.js';
+import { pMap } from '../core/util.js';
 
 const PAGES = [
   { key: 'appearance', label: '外观', desc: '主题、配色、开屏页、播放器样式', icon: 'palette' },
-  { key: 'audio', label: '音源', desc: '启用的平台、偏好平台与曲风、音质', icon: 'equalizer' },
+  { key: 'audio', label: '音源', desc: '启用的平台、偏好优先级、洛雪音源与音质', icon: 'equalizer' },
   { key: 'playback', label: '播放', desc: '播放行为与音量', icon: 'headset' },
   { key: 'data', label: '数据', desc: '备份、导入、清理', icon: 'storage' },
   { key: 'about', label: '关于', desc: '版本、仓库与配置文件位置', icon: 'info' },
@@ -37,6 +40,7 @@ export async function render(root, params = {}) {
   if (!page) return renderIndex(root);
   if (page === 'appearance') return renderAppearance(root);
   if (page === 'audio') return renderAudio(root);
+  if (page === 'lx') return renderLx(root);
   if (page === 'playback') return renderPlayback(root);
   if (page === 'data') return renderData(root);
   if (page === 'about') return renderAbout(root);
@@ -103,9 +107,9 @@ function subHead(title, desc) {
     </div>`;
 }
 
-function bindBack(root) {
+function bindBack(root, target = '#/settings') {
   root.querySelector('#setBack')?.addEventListener('click', () => {
-    location.hash = '#/settings';
+    location.hash = target;
   });
 }
 
@@ -400,19 +404,32 @@ async function renderAudio(root) {
       </div>
 
       <div class="settings-group">
-        <div class="settings-group__head">偏好</div>
+        <div class="settings-group__head">音源优先级</div>
         <div class="setting-row setting-row--stack">
           <div class="setting-row__text">
-            <div class="setting-row__title">偏好音源</div>
-            <div class="setting-row__desc">换源和搜索优先走这里选中的平台，留空表示一视同仁</div>
+            <div class="setting-row__title">播放换源顺序与来源排序（用 ↑ ↓ 调整，越靠上越优先）</div>
+            <div class="setting-row__desc">默认顺序：网易云 → QQ音乐 → 酷我 → 酷狗 → 咪咕。当前平台播放失败时按此顺序换源，搜索结果行内的来源角标与排序也按此顺序排列。</div>
           </div>
-          <div class="setting-row__control">
-            <div class="chip-row chip-row--scroll" id="prefSourceChips">
-              ${Object.entries(SOURCES).filter(([k]) => k !== 'local').map(([k, v]) => `
-                <button class="chip ${pref.includes(k) ? 'is-active' : ''}" data-pref-src="${k}">
-                  ${esc(v.name)}
-                </button>`).join('')}
+          <div class="setting-row__control" style="display:flex;flex-direction:column;align-items:stretch;gap:8px;width:100%;max-width:560px">
+            <div id="prefOrderList">
+              ${(() => {
+                const base = ['netease', 'qq', 'kuwo', 'kugou', 'migu'];
+                const extra = pref.filter((k) => base.indexOf(k) < 0 && SOURCES[k] && k !== 'local');
+                const ordered = [...pref.filter((k) => base.indexOf(k) >= 0), ...base.filter((k) => pref.indexOf(k) < 0), ...extra];
+                return ordered.map((k, i) => `
+                  <div class="setting-row" style="padding:8px 12px;border:1px solid var(--outline-variant);border-radius:12px;margin-bottom:6px">
+                    <div class="setting-row__text" style="flex-direction:row;display:flex;align-items:center;gap:10px">
+                      <span class="lx-src-rank">${i + 1}</span>
+                      <span class="setting-row__title">${esc(SOURCES[k]?.name || k)}</span>
+                    </div>
+                    <div class="setting-row__control" style="display:flex;gap:4px">
+                      <button class="icon-btn icon-btn--sm" data-pref-move="${k}" data-dir="-1" title="上移" ${i === 0 ? 'disabled' : ''}>${icon('up', 'icon-sm')}</button>
+                      <button class="icon-btn icon-btn--sm" data-pref-move="${k}" data-dir="1" title="下移" ${i === ordered.length - 1 ? 'disabled' : ''}>${icon('down', 'icon-sm')}</button>
+                    </div>
+                  </div>`).join('');
+              })()}
             </div>
+            <button class="btn btn--outline btn--sm" id="prefOrderReset" style="align-self:flex-start">恢复默认顺序（网易 → QQ → 酷我 → 酷狗 → 咪咕）</button>
           </div>
         </div>
         <div class="setting-row setting-row--stack">
@@ -427,6 +444,72 @@ async function renderAudio(root) {
                   ${esc(g.name)}
                 </button>`).join('')}
             </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-group">
+        <div class="settings-group__head">洛雪音源</div>
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">启用洛雪音源链路</div>
+            <div class="setting-row__desc">原生平台解析失败时，先走洛雪 18 源链路（酷我车机/曲库匹配/星海/遇风等）再兜底聚合站</div>
+          </div>
+          <div class="setting-row__control">
+            <label class="switch">
+              <input type="checkbox" id="swLxEnabled" ${s.lxEnabled !== false ? 'checked' : ''}>
+              <span class="switch__track"><span class="switch__thumb"></span></span>
+            </label>
+          </div>
+        </div>
+        <a class="setting-row setting-row--link" href="#/settings/lx" data-link style="text-decoration:none;border-top:1px solid var(--outline-variant)">
+          <span class="setting-row__icon">${icon('music')}</span>
+          <div class="setting-row__text">
+            <div class="setting-row__title">洛雪音源管理</div>
+            <div class="setting-row__desc">已开启 ${(s.enabledLxSources || DEFAULT_LX_SOURCES).length} / 18 个 · 自定义顺序、单独开关与在线实测</div>
+          </div>
+          <div class="setting-row__control">
+            <span class="icon-btn icon-btn--sm" style="pointer-events:none">${icon('chevron', 'icon-sm')}</span>
+          </div>
+        </a>
+      </div>
+
+      <div class="settings-group">
+        <div class="settings-group__head">可播放性预检与显示</div>
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">自动预检可播放性（搜索与歌单）</div>
+            <div class="setting-row__desc">搜索结果与打开歌单时自动在后台检测有效音频、剔除 30 秒试听片段；搜索页失败的歌曲会自动在同名其它平台版本与洛雪链路间换源，无需手动点击</div>
+          </div>
+          <div class="setting-row__control">
+            <label class="switch">
+              <input type="checkbox" id="swPrecheck" ${s.precheckEnabled !== false ? 'checked' : ''}>
+              <span class="switch__track"><span class="switch__thumb"></span></span>
+            </label>
+          </div>
+        </div>
+        <div class="setting-row" style="border-top:1px solid var(--outline-variant)">
+          <div class="setting-row__text">
+            <div class="setting-row__title">搜索结果显示洛雪音源角标</div>
+            <div class="setting-row__desc">在每首歌的来源栏显示「洛雪」总入口和具体洛雪源角标（如星海、Huibq 等），点一下即可用对应洛雪链路直接播放</div>
+          </div>
+          <div class="setting-row__control">
+            <label class="switch">
+              <input type="checkbox" id="swSearchLx" ${s.searchShowLx !== false ? 'checked' : ''}>
+              <span class="switch__track"><span class="switch__thumb"></span></span>
+            </label>
+          </div>
+        </div>
+        <div class="setting-row" style="border-top:1px solid var(--outline-variant)">
+          <div class="setting-row__text">
+            <div class="setting-row__title">隐藏无法播放的歌曲</div>
+            <div class="setting-row__desc">默认标记「无法播放」但保留展示；开启后在搜索页和歌单里直接隐藏它们（搜索页工具栏也可一键开关）</div>
+          </div>
+          <div class="setting-row__control">
+            <label class="switch">
+              <input type="checkbox" id="swHideFail" ${s.hideUnplayable ? 'checked' : ''}>
+              <span class="switch__track"><span class="switch__thumb"></span></span>
+            </label>
           </div>
         </div>
       </div>
@@ -480,14 +563,43 @@ async function renderAudio(root) {
     store.setSettings({ enabledSources: Array.from(list) });
   });
 
-  root.querySelector('#prefSourceChips')?.addEventListener('click', (e) => {
-    const chip = e.target.closest('[data-pref-src]');
-    if (!chip) return;
-    const key = chip.dataset.prefSrc;
-    const list = new Set(store.settings.prefSources || []);
-    if (list.has(key)) list.delete(key); else list.add(key);
-    chip.classList.toggle('is-active', list.has(key));
-    store.setSettings({ prefSources: Array.from(list) });
+  root.querySelector('#prefOrderList')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-pref-move]');
+    if (!btn || btn.disabled) return;
+    const base = ['netease', 'qq', 'kuwo', 'kugou', 'migu'];
+    const cur = Array.isArray(store.settings.prefSources) && store.settings.prefSources.length
+      ? store.settings.prefSources.filter((k) => SOURCES[k] && k !== 'local')
+      : base.slice();
+    const full = [...cur, ...base.filter((k) => cur.indexOf(k) < 0)];
+    const key = btn.dataset.prefMove;
+    const i = full.indexOf(key);
+    const j = i + Number(btn.dataset.dir || 0);
+    if (i < 0 || j < 0 || j >= full.length) return;
+    [full[i], full[j]] = [full[j], full[i]];
+    store.setSettings({ prefSources: full });
+    renderAudio(root);
+  });
+  root.querySelector('#prefOrderReset')?.addEventListener('click', () => {
+    store.setSettings({ prefSources: ['netease', 'qq', 'kuwo', 'kugou', 'migu'] });
+    renderAudio(root);
+    toastSuccess('已恢复默认音源顺序');
+  });
+
+  root.querySelector('#swLxEnabled')?.addEventListener('change', (e) => {
+    store.setSettings({ lxEnabled: e.target.checked });
+    toastSuccess(e.target.checked ? '洛雪音源链路已启用' : '洛雪音源链路已停用');
+  });
+  root.querySelector('#swPrecheck')?.addEventListener('change', (e) => {
+    store.setSettings({ precheckEnabled: e.target.checked });
+    toastSuccess(e.target.checked ? '自动预检已开启（搜索和歌单会自动检测）' : '自动预检已关闭');
+  });
+  root.querySelector('#swSearchLx')?.addEventListener('change', (e) => {
+    store.setSettings({ searchShowLx: e.target.checked });
+    toastSuccess(e.target.checked ? '搜索结果将显示洛雪音源角标' : '已隐藏搜索结果的洛雪音源角标');
+  });
+  root.querySelector('#swHideFail')?.addEventListener('change', (e) => {
+    store.setSettings({ hideUnplayable: e.target.checked });
+    toastSuccess(e.target.checked ? '将隐藏标记为无法播放的歌曲' : '将显示所有歌曲并标注无法播放项');
   });
 
   root.querySelector('#prefGenreChips')?.addEventListener('click', (e) => {
@@ -508,6 +620,251 @@ async function renderAudio(root) {
   root.querySelector('#searchLimit')?.addEventListener('change', (e) => {
     store.setSettings({ searchLimit: Number(e.target.value) });
   });
+}
+
+/* ==========================================================================
+   洛雪音源管理（18 源开关、优先级、在线实测）
+   ========================================================================== */
+function lxOrderedAll() {
+  const order = Array.isArray(store.settings.lxSourceOrder) ? store.settings.lxSourceOrder : [];
+  const rank = (id) => {
+    const i = order.indexOf(id);
+    return i >= 0 ? i : order.length + ALL_LX_SOURCE_IDS.indexOf(id);
+  };
+  return ALL_LX_SOURCE_IDS.slice().sort((a, b) => rank(a) - rank(b));
+}
+
+const LX_VIA_LABEL = {
+  'kw-car': '酷我车机', 'kw-car-hq': '酷我高品', 'kw-match': '曲库匹配',
+  'kg-xh': '星海酷狗', 'mg-xh': '星海咪咕', 'tx-yf': '遇风QQ', 'tx-yf-hq': '遇风高品',
+};
+
+let lxProbeTracksCache = null;
+async function getLxProbeTracks() {
+  if (lxProbeTracksCache) return lxProbeTracksCache;
+  const out = {};
+  const targets = [
+    ['kugou', 'kugou'], ['qq', 'qq'], ['migu', 'migu'], ['kuwo', 'kuwo'],
+  ];
+  await Promise.all(targets.map(async ([key, src]) => {
+    try {
+      const list = await SOURCE_IMPL[src].search('晴天 周杰伦', { limit: 3 });
+      const best = (list || []).find((t) => /晴天/.test(t.name)) || list?.[0];
+      if (best) out[key] = best;
+    } catch { /* 忽略，下面用兜底 */ }
+  }));
+  // 兜底样本（只用搜索全都失败时）
+  out.kuwo = out.kuwo || { id: '228908', source: 'kuwo', name: '晴天', artist: '周杰伦', duration: 269000, extra: { rid: '228908' } };
+  out.qq = out.qq || { id: '0039MnYb0qxYhV', source: 'qq', name: '晴天', artist: '周杰伦', duration: 269000, extra: { songmid: '0039MnYb0qxYhV' } };
+  out.kugou = out.kugou || out.kuwo;
+  out.migu = out.migu || out.kuwo;
+  out.netease = out.netease || { id: '186016', source: 'netease', name: '晴天', artist: '周杰伦', duration: 269000 };
+  lxProbeTracksCache = out;
+  return out;
+}
+
+function lxPickProbeSource(meta) {
+  // 优先挑该源的特色链路对应的平台，避免 18 个源全测同一条酷我链路看不出差别
+  for (const src of ['kugou', 'qq', 'migu', 'kuwo', 'netease']) {
+    const ch = meta.chains?.[src];
+    if (ch && ch.length && ch[0] !== 'kw-match') return src;
+  }
+  return 'netease';
+}
+
+async function renderLx(root) {
+  const metaMap = Object.fromEntries(LX_SOURCES.map((s) => [s.id, s]));
+  const enabledSet = () => new Set(store.settings.enabledLxSources || DEFAULT_LX_SOURCES);
+  const results = new Map(); // id -> { ok, text, ms }
+  let testingAll = false;
+
+  root.innerHTML = `
+    <div class="view">
+      ${subHead('洛雪音源', '来自 lx-music-source 社区的 18 个解析源，原生解析失败时按下面顺序依次尝试')}
+
+      <div class="settings-group">
+        <div class="settings-group__head">总开关与批量测试</div>
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">启用洛雪音源</div>
+            <div class="setting-row__desc">顺序越靠上的源越先被调用；排在后面的源通常只在前面全部失败时兜底</div>
+          </div>
+          <div class="setting-row__control">
+            <label class="switch">
+              <input type="checkbox" id="swLxAll" ${store.settings.lxEnabled !== false ? 'checked' : ''}>
+              <span class="switch__track"><span class="switch__thumb"></span></span>
+            </label>
+          </div>
+        </div>
+        <div class="setting-row" style="border-top:1px solid var(--outline-variant)">
+          <div class="setting-row__text">
+            <div class="setting-row__title" id="lxSummaryTitle">共 18 个源，已启用 ${enabledSet().size} 个</div>
+            <div class="setting-row__desc" id="lxSummaryDesc">实测会针对每个源的特色链路请求真实接口并校验返回音频；同链路结果有缓存</div>
+          </div>
+          <div class="setting-row__control" style="display:flex;gap:8px;align-items:center">
+            <button class="btn btn--tonal btn--sm" id="btnLxResetOrder">恢复默认顺序</button>
+            <button class="btn btn--filled btn--sm" id="btnLxTestAll">一键实测</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-group">
+        <div class="settings-group__head">源列表（↑ 提高优先级，↓ 降低优先级）</div>
+        <div class="lx-src-list" id="lxList"></div>
+      </div>
+
+      <div class="settings-group">
+        <a class="setting-row setting-row--link" href="${LX_REPO_URL}" target="_blank" rel="noopener" style="text-decoration:none">
+          <span class="setting-row__icon">${icon('link')}</span>
+          <div class="setting-row__text">
+            <div class="setting-row__title">源项目：pdone / lx-music-source</div>
+            <div class="setting-row__desc">查看上游原始脚本与版本说明（打开 GitHub 仓库）</div>
+          </div>
+          <div class="setting-row__control">${icon('chevron', 'icon-sm')}</div>
+        </a>
+      </div>
+    </div>`;
+
+  bindBack(root, '#/settings/audio');
+
+  function drawList() {
+    const ids = lxOrderedAll();
+    const enabled = enabledSet();
+    const listEl = root.querySelector('#lxList');
+    if (!listEl) return;
+    listEl.innerHTML = ids.map((id, i) => {
+      const m = metaMap[id];
+      const on = enabled.has(id);
+      const r = results.get(id);
+      const probeSrc = lxPickProbeSource(m);
+      return `
+        <div class="lx-src-item ${on ? '' : 'is-off'}" data-lx-row="${id}">
+          <div class="lx-src-rank" title="当前第 ${i + 1} 优先级">${i + 1}</div>
+          <div class="lx-src-main">
+            <div class="lx-src-title">
+              <span>${esc(m.name)}</span>
+              <span class="source-tag">v${esc(m.version)}</span>
+            </div>
+            <div class="lx-src-sub" title="${esc(m.summary)}">${esc(m.summary)}</div>
+            <div class="lx-src-sub">特色链路：${esc(SOURCES[probeSrc]?.short || probeSrc)} · 作者：${esc(m.author)}</div>
+            <div class="lx-test-out ${r ? (r.ok ? 'is-ok' : 'is-fail') : ''}" data-out="${id}" ${r ? '' : 'style="display:none"'}>${r ? esc(r.text) : ''}</div>
+          </div>
+          <div class="lx-src-ops">
+            <button class="icon-btn icon-btn--sm" data-lx-up="${id}" title="提高优先级" ${i === 0 ? 'disabled' : ''}>${icon('up', 'icon-sm')}</button>
+            <button class="icon-btn icon-btn--sm" data-lx-down="${id}" title="降低优先级" ${i === ids.length - 1 ? 'disabled' : ''}>${icon('down', 'icon-sm')}</button>
+            <button class="btn btn--outline btn--sm" data-lx-test="${id}" title="单独实测该源">实测</button>
+            <label class="switch" style="margin-left:4px">
+              <input type="checkbox" data-lx-sw="${id}" ${on ? 'checked' : ''} aria-label="启用${esc(m.name)}">
+              <span class="switch__track"><span class="switch__thumb"></span></span>
+            </label>
+          </div>
+        </div>`;
+    }).join('');
+
+    const tEl = root.querySelector('#lxSummaryTitle');
+    if (tEl) tEl.textContent = `共 18 个源，已启用 ${enabled.size} 个`;
+  }
+
+  async function testOne(id) {
+    const m = metaMap[id];
+    if (!m) return;
+    const setOut = (cls, text) => {
+      results.set(id, { ok: cls === 'is-ok', text });
+      const el = root.querySelector(`[data-out="${id}"]`);
+      if (el && el.isConnected) {
+        el.style.display = '';
+        el.className = `lx-test-out ${cls}`;
+        el.textContent = text;
+      }
+    };
+    setOut('is-running', '正在实测…');
+    const t0 = performance.now();
+    try {
+      const probes = await getLxProbeTracks();
+      const src = lxPickProbeSource(m);
+      const res = await resolveByLx(id, probes[src], { quality: store.settings.quality });
+      const okAudio = await quickAudioCheck(res.url, 7000);
+      const ms = Math.round(performance.now() - t0);
+      if (!okAudio) {
+        setOut('is-fail', `✘ 返回的地址无法播放（${LX_VIA_LABEL[res.via] || res.via}，${ms} ms）`);
+        return false;
+      }
+      setOut('is-ok', `✔ 可正常取链 · ${LX_VIA_LABEL[res.via] || res.via} · ${ms} ms`);
+      return true;
+    } catch (e) {
+      const ms = Math.round(performance.now() - t0);
+      setOut('is-fail', `✘ ${e?.message || '解析失败'}（${ms} ms）`);
+      return false;
+    }
+  }
+
+  root.querySelector('#swLxAll')?.addEventListener('change', (e) => {
+    store.setSettings({ lxEnabled: e.target.checked });
+  });
+
+  root.querySelector('#btnLxResetOrder')?.addEventListener('click', () => {
+    store.setSettings({ lxSourceOrder: DEFAULT_LX_SOURCES.slice() });
+    drawList();
+    toastSuccess('已恢复默认源优先级');
+  });
+
+  root.querySelector('#btnLxTestAll')?.addEventListener('click', async () => {
+    if (testingAll) return;
+    testingAll = true;
+    const btn = root.querySelector('#btnLxTestAll');
+    if (btn) { btn.disabled = true; btn.textContent = '实测中…'; }
+    const ids = lxOrderedAll().filter((id) => enabledSet().has(id));
+    const ordered = ids.length ? ids : lxOrderedAll();
+    let okCount = 0;
+    let done = 0;
+    const desc = root.querySelector('#lxSummaryDesc');
+    await pMap(ordered, async (id) => {
+      const ok = await testOne(id);
+      if (ok) okCount++;
+      done++;
+      if (desc) desc.textContent = `实测进度 ${done}/${ordered.length}，当前通过 ${okCount} 个…`;
+    }, 2);
+    if (desc) desc.textContent = `实测完成：${okCount} / ${ordered.length} 个源当前可用。个别未通过的源不影响整体使用，会自动跳过。`;
+    if (btn) { btn.disabled = false; btn.textContent = '一键实测'; }
+    testingAll = false;
+  });
+
+  root.querySelector('#lxList')?.addEventListener('click', async (e) => {
+    const up = e.target.closest('[data-lx-up]');
+    const down = e.target.closest('[data-lx-down]');
+    if (up || down) {
+      const id = (up || down).dataset.lxUp || (up || down).dataset.lxDown;
+      const ids = lxOrderedAll();
+      const i = ids.indexOf(id);
+      const j = up ? i - 1 : i + 1;
+      if (i < 0 || j < 0 || j >= ids.length) return;
+      [ids[i], ids[j]] = [ids[j], ids[i]];
+      store.setSettings({ lxSourceOrder: ids });
+      drawList();
+      return;
+    }
+    const btn = e.target.closest('[data-lx-test]');
+    if (btn) {
+      btn.disabled = true;
+      await testOne(btn.dataset.lxTest);
+      btn.disabled = false;
+    }
+  });
+
+  root.querySelector('#lxList')?.addEventListener('change', (e) => {
+    const sw = e.target.closest('[data-lx-sw]');
+    if (!sw) return;
+    const id = sw.dataset.lxSw;
+    const s = new Set(store.settings.enabledLxSources || DEFAULT_LX_SOURCES);
+    if (sw.checked) s.add(id); else s.delete(id);
+    store.setSettings({ enabledLxSources: Array.from(s) });
+    const row = root.querySelector(`[data-lx-row="${id}"]`);
+    if (row) row.classList.toggle('is-off', !sw.checked);
+    const tEl = root.querySelector('#lxSummaryTitle');
+    if (tEl) tEl.textContent = `共 18 个源，已启用 ${s.size} 个`;
+  });
+
+  drawList();
 }
 
 /* ==========================================================================
@@ -815,7 +1172,7 @@ async function renderAbout(root) {
           <div class="about-card" style="border:none;padding:0;width:100%">
             <img src="./assets/icon-192.png" alt="" style="border-radius:14px;box-shadow:var(--shadow-1)">
             <div style="flex:1;min-width:0">
-              <div style="font:var(--text-h3);margin-bottom:4px">BM Free Music <span style="color:var(--on-surface-muted);font-weight:400;font-size:13px">v2.0.0</span></div>
+              <div style="font:var(--text-h3);margin-bottom:4px">BM Free Music <span style="color:var(--on-surface-muted);font-weight:400;font-size:13px">v2.2.0</span></div>
               <p style="color:var(--on-surface-muted);font-size:13px;line-height:1.7">
                 多平台聚合音乐播放器 · Apple HIG 设计语言
               </p>

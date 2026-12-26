@@ -7,7 +7,7 @@
 import { store, Store } from './store.js';
 import { resolveTrack, getLyric, parseLrc } from '../api/sources.js';
 import { translateLines, lyricNeedsTranslation } from '../api/translate.js';
-import { markFailed, clearFailed } from './playfail.js';
+import { markFailed, clearFailed, isFailed } from './playfail.js';
 
 class Player {
   constructor() {
@@ -18,6 +18,9 @@ class Player {
     this._listeners = new Map();
     this._resolveToken = 0;
     this._autoplayToken = 0;        // pause()/reset() 递增，阻止正在加载的曲目加载完后又自动播放
+    this._autoSkipCount = 0;
+    this._recoverToken = -1;
+    this._sessionFailed = new Set();
     this._waitingGesture = false;   // 自动播放被拦，等待用户手势
     this._bindAudio();
     this._restoreVolume();
@@ -74,11 +77,10 @@ class Player {
     a.addEventListener('error', () => {
       // 主动清空 src（切歌/停止/清空队列）时浏览器也会触发 error，忽略之
       if (!a.getAttribute('src') || !this.current) return;
+      if (this.state === 'loading') return;
       const err = a.error;
       const msg = err ? `音频错误 (code ${err.code})` : '音频加载失败';
-      this.state = 'error';
-      if (this.current) markFailed(this.current, msg);
-      this.emit('error', { message: msg, track: this.current });
+      this._recoverAudioError(this.current, this._resolveToken, msg);
     });
 
     a.addEventListener('waiting', () => this.emit('buffering', true));
@@ -113,6 +115,8 @@ class Player {
     const list = (tracks || []).filter(Boolean);
     if (!list.length) return;
     const idx = Math.max(0, Math.min(startIndex, list.length - 1));
+    this._autoSkipCount = 0;
+    this._sessionFailed.clear();
     store.setQueue(list, idx);
     this.emit('queue', list);
     await this._load(list[idx]);
@@ -156,22 +160,33 @@ class Player {
       if (token !== this._resolveToken) return;
       this._clearAudio();
       markFailed(track, e.message);
+      this._sessionFailed.add(track.key || Store.keyOf(track));
+      this._autoSkipCount++;
       this.state = 'error';
       this.emit('error', { message: e.message, track });
       this.emit('state', this.state);
+      // 歌单里当前这首所有平台都解析不出来时，自动往后切到第一首可播的歌（不无限循环）
+      if (autoplay && store.settings.autoNext) this._skipToPlayable(track, token);
       return;
     }
     if (token !== this._resolveToken) return; // 已被更新的请求取代或已清空
 
     clearFailed(track);
+    this._autoSkipCount = 0;
     this.emit('playable', track);
 
     if (res.cover && !track.cover) {
       track.cover = res.cover;
       this.emit('track', track);
     }
-    if (res.fallbackFrom) {
-      this.emit('fallback', { from: track.source, via: res.matched, track });
+    if (res.fallbackFrom || res.viaLx) {
+      this.emit('fallback', {
+        from: track.source,
+        via: res.matched || res.matchedKw || null,
+        matched: res.matched || null,
+        lxName: res.viaLx || '',
+        track,
+      });
     }
     if (res.trial) {
       this.emit('trial', { reason: res.trialReason || '仅找到试听片段', track });
@@ -201,10 +216,51 @@ class Player {
     store.recordPlay(track);
   }
 
+  /** 音频播放中加载失败（如直链过期/防盗链）：清掉预检缓存重新走一次完整换源，再不行才切下一首 */
+  async _recoverAudioError(track, token, msg) {
+    if (!track || token !== this._resolveToken) return;
+    if (this._recoverToken === token) {
+      this._clearAudio();
+      this.state = 'error';
+      markFailed(track, msg);
+      this._sessionFailed.add(track.key || Store.keyOf(track));
+      this._autoSkipCount++;
+      this.emit('error', { message: msg, track });
+      this.emit('state', this.state);
+      if (store.settings.autoNext) this._skipToPlayable(track, token);
+      return;
+    }
+    this._recoverToken = token;
+    if (track.extra) delete track.extra.preResolved;
+    try {
+      const clean = { ...track };
+      delete clean._lxId;
+      const res = await resolveTrack(clean, { allowFallback: true });
+      if (token !== this._resolveToken || !res?.url) throw new Error('换源未拿到地址');
+      clearFailed(track);
+      this.audio.src = res.url;
+      this.audio.load();
+      await this.audio.play();
+      if (res.fallbackFrom || res.viaLx) {
+        this.emit('fallback', { from: track.source, via: res.matched || null, matched: res.matched || null, lxName: res.viaLx || '', track });
+      }
+    } catch {
+      if (token !== this._resolveToken) return;
+      this._clearAudio();
+      this.state = 'error';
+      markFailed(track, msg);
+      this._sessionFailed.add(track.key || Store.keyOf(track));
+      this._autoSkipCount++;
+      this.emit('error', { message: msg, track });
+      this.emit('state', this.state);
+      if (store.settings.autoNext) this._skipToPlayable(track, token);
+    }
+  }
+
   async _loadLyric(track) {
     const token = this._resolveToken;
     try {
-      const { lrc, tlyric } = await getLyric(track);
+      const { lrc, tlyric, from } = await getLyric(track);
       if (token !== this._resolveToken) return;
       const lines = parseLrc(lrc);
       this._mergeTlyric(lines, tlyric);
@@ -212,6 +268,7 @@ class Player {
         raw: lrc,
         tlyric,
         lines,
+        from: from || track.source,
       };
       this.emit('lyric', this.lyric);
       // 外语歌词且平台没给译文 → 调 Bing 自动翻译（不阻塞播放，失败静默）
@@ -449,6 +506,32 @@ class Player {
     let guard = 0;
     while (idx === exclude && guard++ < 12) idx = Math.floor(Math.random() * len);
     return idx;
+  }
+
+  /** 当前曲彻底失败后自动顺延到后面第一个未失败的曲目（仅向前，不开循环就不回卷） */
+  _skipToPlayable(failedTrack, token) {
+    const q = store.state.queue || [];
+    if (q.length < 2 || token !== this._resolveToken) return;
+    if (this._autoSkipCount >= q.length) return;
+    const curIdx = store.state.queueIndex >= 0
+      ? store.state.queueIndex
+      : q.findIndex((x) => Store.keyOf(x) === Store.keyOf(failedTrack));
+    const start = curIdx >= 0 ? curIdx : 0;
+    const loop = store.settings.repeat === 'all';
+    for (let step = 1; step < q.length; step++) {
+      const raw = start + step;
+      if (!loop && raw >= q.length) break;
+      const idx = raw % q.length;
+      const cand = q[idx];
+      if (!cand || Store.keyOf(cand) === Store.keyOf(failedTrack)) continue;
+      if (isFailed(cand) || this._sessionFailed.has(Store.keyOf(cand))) continue;
+      store.state.queueIndex = idx;
+      store.save();
+      this.emit('queueindex', idx);
+      this.emit('skipfailed', { from: failedTrack, to: cand });
+      this._load(cand, { autoplay: true });
+      return;
+    }
   }
 
   async _handleEnded() {

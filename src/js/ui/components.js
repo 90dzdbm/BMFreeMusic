@@ -67,7 +67,7 @@ export function trackRowHTML(track, {
   const fail = failInfo(track);
 
   return `
-  <div class="track ${active ? 'is-current' : ''} ${fail ? 'is-unplayable' : ''}"
+  <div class="track ${active ? 'is-current' : ''} ${fail ? 'is-unplayable' : ''} ${fail && store.settings.hideUnplayable ? 'is-filtered-out' : ''}"
        data-index="${index}" data-list="${esc(listId)}" data-key="${esc(track.key)}"
        style="--i:${Math.min(index, 12)}" role="row" tabindex="0">
     <div class="track__index">
@@ -80,7 +80,7 @@ export function trackRowHTML(track, {
         <div class="track__title">
           <span class="track__name">${esc(track.name)}</span>
           ${showSource ? `<span class="source-tag" data-src="${esc(track.source)}">${esc(src.short)}</span>` : ''}
-          ${fail ? `<span class="track__warn" title="${esc(fail.reason)}">${icon('error', 'icon-xs')}无法播放</span>` : ''}
+          ${fail ? `<span class="track__warn" title="${esc(fail.reason)}">${icon('error', 'icon-xs')}${String(fail.reason || '').startsWith('预检') ? '预检未通过' : '无法播放'}</span>` : ''}
         </div>
         <div class="track__artist">${esc(track.artist)}${showAlbum && track.album ? `<span class="track__album-inline"> · ${esc(track.album)}</span>` : ''}</div>
       </div>

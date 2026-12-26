@@ -3,10 +3,10 @@
  */
 
 import { store, SOURCES } from '../core/store.js';
-import { getPlaylist, probePlayable } from '../api/sources.js';
+import { getPlaylist } from '../api/sources.js';
 import { imgUrl } from '../api/gateway.js';
-import { isFailed, markFailed, clearFailed } from '../core/playfail.js';
-import { jobs } from '../core/jobs.js';
+import { isFailed, failInfo } from '../core/playfail.js';
+import { precheckBatch } from '../core/precheck.js';
 import {
   tracklistHTML, skeletonTracks, emptyState, coverOf, placeholderCover,
   openMenu, confirmDialog, promptDialog,
@@ -82,6 +82,9 @@ async function renderOnline(root, source, id) {
           <div class="pl-head__actions">
             <button class="btn btn--filled" id="playAll">${icon('play')} 播放全部</button>
             <button class="btn btn--outline" id="importToMine">${icon('download')} 收藏到我的歌单</button>
+            <button class="btn ${store.settings.hideUnplayable ? 'btn--tonal' : 'btn--outline'}" id="plToggleHide" title="开启后列表直接隐藏标记为无法播放的歌曲">${icon('filter', 'icon-sm')}隐藏无法播放</button>
+            <span class="precheck-auto" id="plPrecheckAuto"><span class="precheck-auto__dot"></span><span id="plPrecheckText">${store.settings.precheckEnabled === false ? '自动预检已关闭' : '自动预检：准备中…'}</span></span>
+            <button class="btn btn--text btn--sm" id="plPrecheck" title="立即重新自动检测前 100 首是否可播">重检</button>
             <button class="btn btn--text" id="exportJson">${icon('upload')} 导出</button>
           </div>
         </div>
@@ -91,8 +94,56 @@ async function renderOnline(root, source, id) {
 
   root.querySelector('#playAll')?.addEventListener('click', () => {
     if (!pl.tracks.length) return toast('这个歌单是空的');
-    player.playList(pl.tracks, 0);
+    const list = store.settings.hideUnplayable ? pl.tracks.filter((t) => !isFailed(t)) : pl.tracks;
+    player.playList(list.length ? list : pl.tracks, 0);
   });
+
+  root.querySelector('#plToggleHide')?.addEventListener('click', (e) => {
+    const next = !store.settings.hideUnplayable;
+    store.setSettings({ hideUnplayable: next });
+    const btn = e.currentTarget;
+    btn.className = `btn ${next ? 'btn--tonal' : 'btn--outline'}`;
+    document.querySelectorAll('.track[data-key]').forEach((row) => {
+      row.classList.toggle('is-filtered-out', next && isFailed({ key: row.dataset.key }));
+    });
+    toast(next ? '已开启：隐藏无法播放的歌曲' : '已关闭：显示全部歌曲');
+  });
+
+  let autoDisposed = false;
+  const runAutoCheck = async (force = false) => {
+    if (!pl.tracks.length) return;
+    const textEl = root.querySelector('#plPrecheckText');
+    const boxEl = root.querySelector('#plPrecheckAuto');
+    const status = (msg, running) => {
+      if (autoDisposed) return;
+      if (textEl) textEl.textContent = msg;
+      boxEl?.classList.toggle('is-running', !!running);
+    };
+    status('自动预检中 0/…', true);
+    const { done, total, good, bad } = await precheckBatch(pl.tracks.slice(0, 100), {
+      concurrency: 5,
+      force,
+      shouldContinue: () => !autoDisposed,
+      onProgress: (d, t, tr, r, stat) => {
+        if (autoDisposed) return;
+        syncPlaylistBadges(root, [tr]);
+        status(`自动预检中 ${d}/${t}（可播 ${stat.good}）`, true);
+      },
+    });
+    if (autoDisposed) return;
+    syncPlaylistBadges(root, pl.tracks);
+    status(`自动预检完成：${good} 可播${bad ? ` / ${bad} 暂无可用源` : ''}`, false);
+  };
+
+  root.querySelector('#plPrecheck')?.addEventListener('click', () => {
+    if (!pl.tracks.length) return toast('这个歌单是空的');
+    runAutoCheck(true).catch(() => {});
+  });
+
+  // 打开歌单即自动预检（尊重设置里的自动预检开关）
+  setTimeout(() => {
+    if (!autoDisposed && store.settings.precheckEnabled !== false) runAutoCheck(false).catch(() => {});
+  }, 500);
 
   root.querySelector('#importToMine')?.addEventListener('click', async () => {
     const choice = await openMenuChoice(root.querySelector('#importToMine'), pl);
@@ -117,6 +168,8 @@ async function renderOnline(root, source, id) {
       toastError(`导出失败：${e.message}`, { duration: 4500 });
     }
   });
+
+  return () => { autoDisposed = true; };
 }
 
 function openMenuChoice(anchor, pl) {
@@ -167,7 +220,8 @@ function renderLocal(root, id) {
           ${pl.desc ? `<p class="pl-desc" style="color:var(--on-surface-muted);font-size:14px">${esc(pl.desc)}</p>` : ''}
           <div class="pl-head__actions">
             <button class="btn btn--filled" id="playAll">${icon('play')} 播放全部</button>
-            <button class="btn btn--outline" id="checkHealth">${icon('check_circle')} 检查可用性</button>
+            <span class="precheck-auto" id="plPrecheckAuto"><span class="precheck-auto__dot"></span><span id="plPrecheckText">${store.settings.precheckEnabled === false ? '自动预检已关闭' : '自动预检：准备中…'}</span></span>
+            <button class="btn btn--text btn--sm" id="checkHealth" title="立即重新自动检测前 50 首">重检</button>
             <button class="btn btn--text" id="addFiles">${icon('upload')} 添加本地文件</button>
             <button class="btn btn--text" id="renamePl">${icon('settings')} 重命名</button>
             <button class="btn btn--text" id="deletePl" style="color:var(--error)">${icon('trash')} 删除</button>
@@ -195,9 +249,29 @@ function renderLocal(root, id) {
     player.playList(pl.tracks, 0);
   });
 
-  root.querySelector('#checkHealth')?.addEventListener('click', () => {
-    startHealthCheck(root, pl);
+  let autoDisposed = false;
+  const runLocalAuto = (force = false) => runAutoPrecheck(pl, force, {
+    limit: 50,
+    isAlive: () => !autoDisposed,
+    onUpdate: (msg, running, tracks) => {
+      if (autoDisposed) return;
+      const textEl = root.querySelector('#plPrecheckText');
+      const boxEl = root.querySelector('#plPrecheckAuto');
+      if (textEl) textEl.textContent = msg;
+      boxEl?.classList.toggle('is-running', !!running);
+      if (tracks) syncPlaylistBadges(root, tracks);
+    },
   });
+
+  root.querySelector('#checkHealth')?.addEventListener('click', () => runLocalAuto(true).catch(() => {}));
+  setTimeout(() => {
+    if (!autoDisposed && store.settings.precheckEnabled !== false) runLocalAuto(false).catch(() => {});
+  }, 500);
+
+  const onHideSetting = () => {
+    syncPlaylistBadges(root, pl.tracks);
+  };
+  document.addEventListener('bmfm-settings', onHideSetting);
 
   root.querySelector('#purgeBad')?.addEventListener('click', async () => {
     const ok = await confirmDialog({
@@ -238,6 +312,11 @@ function renderLocal(root, id) {
     window.__bmfmAddFilesTo = id;
     document.getElementById('localFileInput')?.click();
   });
+
+  return () => {
+    autoDisposed = true;
+    document.removeEventListener('bmfm-settings', onHideSetting);
+  };
 }
 
 /* ==========================================================================
@@ -282,73 +361,49 @@ function renderLiked(root) {
 }
 
 /* ==========================================================================
-   歌单体检（后台任务）
+   歌单自动预检：无需手动点按钮，打开歌单后台自动检测（含洛雪链路），结果直接写预解析地址
    ========================================================================== */
-function startHealthCheck(root, pl) {
-  const running = jobs.jobs.find((j) => j.type === 'check' && j.status === 'running');
-  if (running) {
-    toast(`${running.title} 还在跑，稍等一下`);
-    return;
+function syncPlaylistBadges(root, tracks) {
+  for (const t of tracks || []) {
+    if (!t?.key) continue;
+    const selector = `.track[data-key="${(window.CSS && CSS.escape) ? CSS.escape(t.key) : t.key.replace(/"/g, '\\"')}"]`;
+    root.querySelectorAll(selector).forEach((row) => {
+      const f = failInfo(t);
+      const failed = !!f;
+      row.classList.toggle('is-unplayable', failed);
+      row.classList.toggle('is-filtered-out', failed && !!store.settings.hideUnplayable);
+      const title = row.querySelector('.track__title');
+      if (!title) return;
+      let warn = title.querySelector('.track__warn');
+      if (failed) {
+        const reason = f.reason || '';
+        const label = reason.startsWith('预检') ? '预检未通过' : '无法播放';
+        if (!warn) {
+          warn = document.createElement('span');
+          warn.className = 'track__warn';
+          title.appendChild(warn);
+        }
+        warn.textContent = label;
+        warn.title = reason || '该音源无法播放';
+      } else if (warn) {
+        warn.remove();
+      }
+    });
   }
-  if (!pl.tracks.length) return toast('歌单是空的');
-
-  const job = jobs.create('check', `体检「${pl.name}」`, pl.tracks.length);
-  job.log(`开始检查 ${pl.tracks.length} 首曲目的播放可用性`);
-  toastSuccess('体检已在后台开始，顶栏可以看进度');
-
-  runHealthCheck(job, pl, () => {
-    if (location.hash === `#/local/${pl.id}`) {
-      renderLocal(root, pl.id);
-    }
-  }).catch((e) => job.fail(e));
 }
 
-async function runHealthCheck(job, pl, onDone) {
-  let good = 0;
-  let bad = 0;
-  let switched = 0;
-  const replaced = new Map(); // 原曲目 key → 换源后的完整曲目
-
-  await pMap(pl.tracks, async (track) => {
-    if (job.canceled) return;
-    const r = await probePlayable(track);
-    if (r.ok) {
-      clearFailed(track);
-      good++;
-      if (r.matched && r.matched.key !== track.key) {
-        // 原平台只给试听片段或已不可播：自动换成同曲同歌手的完整版本
-        replaced.set(track.key, {
-          ...r.matched,
-          duration: r.actualDuration || r.matched.duration || track.duration,
-          cover: r.matched.cover || track.cover,
-        });
-        switched++;
-        job.log(`↻ ${track.name} → ${SOURCES[r.via]?.short || r.via}`);
-      }
-    } else {
-      markFailed(track, r.reason);
-      bad++;
-      job.log(`✘ ${track.name} — ${r.reason}`, 'warn');
-    }
-    job.step(`${good} 可播 / ${bad} 不可播${switched ? ` / ${switched} 已换源` : ''}`);
-  }, 3);
-
-  // 按原顺序写回；换源后可能与歌单里另一首重复，顺手去重
-  if (switched) {
-    const seen = new Set();
-    const next = [];
-    for (const t of pl.tracks) {
-      const rep = replaced.get(t.key) || t;
-      const k = rep.key || `${rep.source}:${rep.id}`;
-      if (seen.has(k)) continue;
-      seen.add(k);
-      next.push(rep);
-    }
-    store.updatePlaylist(pl.id, { tracks: next });
-  }
-
-  job.log(`检查完毕：${good} 可播，${bad} 不可播${switched ? `，${switched} 首已自动换源` : ''}`);
-  job.finish({ total: pl.tracks.length, good, bad, switched });
-  toast(`体检完成：${good} 可播，${bad} 不可播${switched ? `，已换源 ${switched} 首` : ''}`);
-  try { onDone?.(); } catch { /* 页面可能已切走 */ }
+async function runAutoPrecheck(pl, force, { limit = 50, isAlive = () => true, onUpdate = () => {} } = {}) {
+  if (!pl?.tracks?.length) return;
+  const list = pl.tracks.slice(0, limit);
+  const { good, done } = await precheckBatch(list, {
+    concurrency: 5,
+    force,
+    shouldContinue: isAlive,
+    onProgress: (d, t, tr, r, stat) => {
+      if (!isAlive()) return;
+      onUpdate(`自动预检中 ${d}/${t}（可播 ${stat.good}）`, true, [tr]);
+    },
+  });
+  if (!isAlive()) return;
+  onUpdate(`自动预检完成：${good} 可播${done - good ? ` / ${done - good} 暂无可用源` : ''}`, false, pl.tracks);
 }

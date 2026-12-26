@@ -269,6 +269,29 @@
 .track:hover { background: var(--fill-2); }
 .track.is-current { background: var(--fill-2); }
 .track.is-unplayable .track__name { color: var(--label-2); }
+.track.is-filtered-out { display: none !important; }
+
+.search-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 0 2px 14px;
+}
+.search-toolbar__hint {
+  font: var(--text-caption);
+  color: var(--label-2);
+  margin-left: auto;
+}
+.precheck-badge {
+  font: var(--text-caption);
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--fill-2);
+  color: var(--label-2);
+  margin-left: 6px;
+}
 
 .track__index {
   font: var(--text-subhead);
@@ -467,6 +490,61 @@
 }
 .src-chip:active { transform: scale(0.96); }
 
+/* 洛雪音源角标：与原生平台角标区分，紫色圆点 + 淡紫底 */
+.src-sep {
+  display: inline-block;
+  width: 1px;
+  height: 12px;
+  background: var(--outline-variant, var(--separator));
+  margin: 0 2px;
+  flex: 0 0 auto;
+}
+.src-chip--lx,
+.src-chip[data-src="lx"] {
+  background: color-mix(in srgb, #7c4dff 12%, var(--fill-2));
+  color: #5b3fd6;
+}
+.src-chip--lx::before,
+.src-chip[data-src="lx"]::before { background: #7c4dff; }
+.src-chip--lx:hover {
+  background: color-mix(in srgb, #7c4dff 22%, var(--fill-2));
+  color: #4527a0;
+}
+.src-chip--lx.is-playing-lx {
+  outline: 1.5px solid #7c4dff;
+}
+[data-theme="dark"] .src-chip--lx,
+[data-theme="dark"] .src-chip[data-src="lx"] {
+  background: color-mix(in srgb, #7c4dff 22%, var(--fill-2));
+  color: #d0bcff;
+}
+.chip.chip--lx.is-active {
+  background: color-mix(in srgb, #7c4dff 16%, transparent);
+  color: #5b3fd6;
+}
+[data-theme="dark"] .chip.chip--lx.is-active { color: #d0bcff; }
+
+.precheck-auto {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font: var(--text-caption);
+  color: var(--label-2);
+  min-height: 24px;
+}
+.precheck-auto__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--google-green-600, #34a853);
+  flex: 0 0 auto;
+}
+.precheck-auto.is-running .precheck-auto__dot {
+  background: var(--primary);
+  animation: precheckPulse 1s ease-in-out infinite alternate;
+}
+@keyframes precheckPulse { from { opacity: 0.3; transform: scale(0.85); } to { opacity: 1; transform: scale(1.15); } }
+
 /* ---------- Chips ---------- */
 .chip-row {
   display: flex;
@@ -518,6 +596,24 @@
   background: var(--fill);
   color: var(--label-2);
 }
+.src-fold { position: relative; display: inline-flex; }
+.src-fold__toggle { gap: 6px; padding: 0 14px; }
+.src-fold__caret { font-size: 12px; line-height: 1; transition: transform var(--dur-fast) var(--ease-out); }
+.src-fold.is-open .src-fold__caret { transform: rotate(180deg); }
+.src-fold__panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 260;
+  width: max-content;
+  max-width: min(88vw, 560px);
+  padding: 10px;
+  background: var(--bg-cell);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-2), 0 0 0 0.5px var(--separator);
+  animation: bmfm-pop var(--dur-fast) var(--ease-out);
+}
+.src-fold__panel[hidden] { display: none !important; }
 .accent-chip i,
 .accent-chip .accent-dot {
   display: inline-block;
@@ -1054,3 +1150,51 @@ a.setting-row:hover, .setting-row--link:hover { background: var(--fill-2); }
     margin-left: auto;
   }
 }
+
+/* 洛雪音源管理页 */
+.lx-src-list { display: flex; flex-direction: column; }
+.lx-src-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--outline-variant);
+}
+.lx-src-item.is-off { opacity: 0.55; }
+.lx-src-rank {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--fill-2);
+  color: var(--label-2);
+  font: var(--text-caption);
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.lx-src-item:nth-child(1) .lx-src-rank { background: rgba(11, 87, 208, 0.14); color: var(--primary); }
+.lx-src-main { flex: 1; min-width: 0; }
+.lx-src-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: var(--text-body);
+  font-weight: 600;
+  color: var(--on-surface);
+}
+.lx-src-sub {
+  font: var(--text-caption);
+  color: var(--label-2);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lx-test-out { font-size: 12px; font-weight: 500; margin-top: 4px; }
+.lx-test-out.is-ok { color: #188038; }
+.lx-test-out.is-fail { color: #d93025; }
+.lx-test-out.is-running { color: var(--label-2); }
+.lx-src-ops { display: flex; align-items: center; gap: 4px; flex: none; }
+.lx-order-bar { display: flex; flex-direction: column; gap: 2px; }

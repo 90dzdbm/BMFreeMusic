@@ -64,7 +64,15 @@ const DEFAULT_STATE = {
     showLyrics: true,
     animations: true,
     // 偏好的音源：非空时搜索与换源都优先走这些平台
-    prefSources: [],
+    prefSources: ['netease', 'qq', 'kuwo', 'kugou', 'migu'],
+    // 洛雪音源（lx-music-source）：原生解析失败时的优先换源链
+    lxEnabled: true,
+    enabledLxSources: ['xinghai', 'jiexiang', 'xinglan', 'yuningxi', 'huibq', 'doubao', 'qdy', 'qingliang', 'suyin', 'huanyin', 'flower', 'grass', 'fish', 'hyw', 'changqing', 'helloworld', 'feichangdao', 'juhe'],
+    lxSourceOrder: [],
+    // 搜索出结果后后台预检可播放性；以及是否把无法播放的曲目隐藏起来
+    precheckEnabled: true,
+    searchShowLx: true,
+    hideUnplayable: false,
     // 偏好的曲风：随便听听按这些关键词抓歌
     prefGenres: [],
     // 已下载到本机的曲目索引（仅下载成功且文件确认存在的）
@@ -158,7 +166,11 @@ function load() {
 
   if (!best) return structuredClone(DEFAULT_STATE);
   try {
-    return migrate(deepMerge(structuredClone(DEFAULT_STATE), best));
+    const st = migrate(deepMerge(structuredClone(DEFAULT_STATE), best));
+    if (!Array.isArray(st.settings.prefSources) || !st.settings.prefSources.length) {
+      st.settings.prefSources = DEFAULT_STATE.settings.prefSources.slice();
+    }
+    return st;
   } catch (e) {
     console.warn('[store] 数据损坏，使用默认状态', e);
     return structuredClone(DEFAULT_STATE);
