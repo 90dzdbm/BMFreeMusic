@@ -607,14 +607,14 @@
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr);
   align-items: center;
   gap: clamp(var(--sp-6), 5vw, var(--sp-12));
   padding: var(--sp-4) 0;
 }
 .np-art {
   justify-self: center;
-  width: min(100%, 460px);
+  width: min(100%, 506px);
   aspect-ratio: 1;
   border-radius: 18px;
   overflow: hidden;
@@ -667,7 +667,7 @@
 /* 展开歌词：把滚动容器约束在剩余高度内，首尾垫片让任意一行都能滚到正中 */
 .nowplaying.is-lyrics-open .nowplaying__body { grid-template-rows: minmax(0, 1fr); }
 /* 展开歌词时封面跟着放大，而不是被歌词挤小 */
-.nowplaying.is-lyrics-open .np-art { width: min(100%, 520px); }
+.nowplaying.is-lyrics-open .np-art { width: min(100%, 572px); }
 .nowplaying.is-lyrics-open .np-info { height: 100%; min-height: 0; align-self: stretch; }
 .nowplaying.is-lyrics-open .np-lyrics {
   flex: 1 1 auto;
@@ -744,7 +744,7 @@
     padding: var(--sp-2) 0;
     align-content: center;
   }
-  .np-art { width: min(66vw, 320px); }
+  .np-art { width: min(72.6vw, 352px); }
   .np-info { width: 100%; text-align: center; }
   .np-title { font-size: 24px; }
   .np-artist { font-size: 16px; }
@@ -757,7 +757,7 @@
        展开歌词时改成拉伸，让歌词吃掉剩下的整段高度。 */
     align-content: stretch;
   }
-  .nowplaying.is-lyrics-open .np-art { width: min(46vw, 200px); }
+  .nowplaying.is-lyrics-open .np-art { width: min(50.6vw, 220px); }
   .nowplaying.is-lyrics-open .np-info {
     height: 100%;
     min-height: 0;

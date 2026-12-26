@@ -5,14 +5,14 @@
  */
 
 import { store, SOURCES } from '../core/store.js';
-import { searchAll, findBilibiliAlternative } from '../api/sources.js';
+import { searchAll } from '../api/sources.js';
 import { trackRowHTML, registerList, coverOf, skeletonTracks, emptyState, openMenu } from '../ui/components.js';
 import { esc, pMap } from '../core/util.js';
-import { groupResults, queryMatchScore } from '../core/ranking.js';
+import { groupResults } from '../core/ranking.js';
 import { player } from '../core/player.js';
 import { icon } from '../ui/icons.js';
 import { toast } from '../ui/toast.js';
-import { precheckTrack } from '../core/precheck.js';
+import { precheckTrack, autoSwapFailedTrack } from '../core/precheck.js';
 import { backfillCovers } from '../core/coverfill.js';
 import { failInfo, isHideable } from '../core/playfail.js';
 import { LX_SOURCES, getEnabledLxIds } from '../api/lx.js';
@@ -417,44 +417,21 @@ export async function render(root, params) {
           const r = await precheckTrack(g.primary, { force });
           checkedGroups.add(g.key);
           if (!r.ok && !canceled && runId === precheckRunId) {
-            // 组内其它平台版本按偏好顺序补查，找到可播的自动设为该组默认版本
-            const variants = orderVariants(g.tracks.filter((t) => t.key !== g.primary.key));
-            for (const v of variants.slice(0, 3)) {
-              const rv = await precheckTrack(v, { force });
-              if (rv.ok) {
-                g.primary = { ...v, cover: v.cover || g.primary.cover };
-                swappedPrimary.set(g.key, v);
-                checkedGroups.add(g.key);
-                swappedCount++;
-                anySwapped = true;
-                break;
-              }
+            // 预检未通过 → 直接自动换源：同组全部其它平台版本（不只前 3 个）→ 跨平台同名匹配 → B 站兜底。
+            const s = await autoSwapFailedTrack(g.primary, {
+              siblings: orderVariants(g.tracks.filter((t) => t.key !== g.primary.key)),
+              signalCheck: () => !canceled && runId === precheckRunId,
+            });
+            if (s.ok && s.swappedTo && !canceled && runId === precheckRunId) {
+              const merged = { ...s.swappedTo, cover: g.primary.cover || g.cover || s.swappedTo.cover };
+              if (!g.tracks.some((t) => t.key === merged.key)) g.tracks = [merged, ...g.tracks];
+              if (!allResults.some((t) => t.key === merged.key)) allResults.push(merged);
+              g.primary = merged;
+              swappedPrimary.set(g.key, merged);
+              checkedGroups.add(g.key);
+              swappedCount++;
+              anySwapped = true;
             }
-          }
-          if (failInfo(g.primary) && !canceled && runId === precheckRunId
-              && g.primary.source !== 'bilibili'
-              && enabled.includes('bilibili')
-              && queryMatchScore(g.primary, q) >= 800) {
-            // 组内与洛雪都失败：跨源去 B 站找「同歌名、时长吻合」的原版完整音频自动兜底换源
-            // （如《采石 - 万能青年旅店》这类网易数字专辑付费独占曲）
-            try {
-              const biliCands = await findBilibiliAlternative(g.primary, { limit: 2 });
-              for (const cand of biliCands) {
-                if (canceled || runId !== precheckRunId) break;
-                const rb = await precheckTrack(cand, { force });
-                if (rb.ok) {
-                  const merged = { ...cand, cover: g.cover || cand.cover };
-                  g.tracks = [merged, ...g.tracks.filter((t) => t.source !== 'bilibili')];
-                  if (!allResults.some((t) => t.key === merged.key)) allResults.push(merged);
-                  g.primary = merged;
-                  swappedPrimary.set(g.key, merged);
-                  checkedGroups.add(g.key);
-                  swappedCount++;
-                  anySwapped = true;
-                  break;
-                }
-              }
-            } catch { /* 跨源兜底失败保持原结果 */ }
           }
           reportProgress();
         } catch {
@@ -535,7 +512,18 @@ export async function render(root, params) {
     const g = groups[idx];
     const track = g?.tracks.find((t) => t.key === chip.dataset.pickSrc);
     if (!track) return;
-    const q = groups.map((x, i) => (i === idx ? track : x.primary));
+    let chosenTrack = track;
+    if (failInfo(track)) {
+      // 点的平台角标预检未通过：直接自动换到该行其它可播平台版本，不死磕失败源
+      const fallback = orderVariants(g.tracks.filter((t) => t.key !== track.key && !failInfo(t)))[0];
+      if (fallback) {
+        chosenTrack = fallback;
+        toast(`已自动换源：${SOURCES[track.source]?.name || track.source} → ${SOURCES[fallback.source]?.name || fallback.source}`);
+      } else {
+        toast('该音源预检未通过，尝试直接播放并在播放中自动换源');
+      }
+    }
+    const q = groups.map((x, i) => (i === idx ? chosenTrack : x.primary));
     player.playList(q, idx);
   });
 

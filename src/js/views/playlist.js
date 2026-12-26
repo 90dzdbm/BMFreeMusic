@@ -120,19 +120,20 @@ async function renderOnline(root, source, id) {
       boxEl?.classList.toggle('is-running', !!running);
     };
     status('自动预检中 0/…', true);
-    const { done, total, good, bad } = await precheckBatch(pl.tracks.slice(0, 100), {
+    const { done, total, good, bad, swapped } = await precheckBatch(pl.tracks.slice(0, 100), {
       concurrency: 5,
       force,
+      swap: true,
       shouldContinue: () => !autoDisposed,
       onProgress: (d, t, tr, r, stat) => {
         if (autoDisposed) return;
         syncPlaylistBadges(root, [tr]);
-        status(`自动预检中 ${d}/${t}（可播 ${stat.good}）`, true);
+        status(`自动预检中 ${d}/${t}（可播 ${stat.good}${stat.swapped ? `，换源 ${stat.swapped}` : ''}）`, true);
       },
     });
     if (autoDisposed) return;
     syncPlaylistBadges(root, pl.tracks);
-    status(`自动预检完成：${good} 可播${bad ? ` / ${bad} 暂无可用源` : ''}`, false);
+    status(`自动预检完成：${good} 可播${swapped ? `（自动换源 ${swapped}）` : ''}${bad ? ` / ${bad} 暂无可用源` : ''}`, false);
   };
 
   root.querySelector('#plPrecheck')?.addEventListener('click', () => {
@@ -398,15 +399,16 @@ function syncPlaylistBadges(root, tracks) {
 async function runAutoPrecheck(pl, force, { limit = 50, isAlive = () => true, onUpdate = () => {} } = {}) {
   if (!pl?.tracks?.length) return;
   const list = pl.tracks.slice(0, limit);
-  const { good, done } = await precheckBatch(list, {
+  const { good, done, swapped } = await precheckBatch(list, {
     concurrency: 5,
     force,
+    swap: true,
     shouldContinue: isAlive,
     onProgress: (d, t, tr, r, stat) => {
       if (!isAlive()) return;
-      onUpdate(`自动预检中 ${d}/${t}（可播 ${stat.good}）`, true, [tr]);
+      onUpdate(`自动预检中 ${d}/${t}（可播 ${stat.good}${stat.swapped ? `，换源 ${stat.swapped}` : ''}）`, true, [tr]);
     },
   });
   if (!isAlive()) return;
-  onUpdate(`自动预检完成：${good} 可播${done - good ? ` / ${done - good} 暂无可用源` : ''}`, false, pl.tracks);
+  onUpdate(`自动预检完成：${good} 可播${swapped ? `（自动换源 ${swapped}）` : ''}${done - good ? ` / ${done - good} 暂无可用源` : ''}`, false, pl.tracks);
 }

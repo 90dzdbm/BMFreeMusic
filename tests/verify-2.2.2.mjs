@@ -180,11 +180,12 @@ await test('06b 不确定的失败挂「可能播不了」，确定的才挂「�
 
 await test('07 全屏播放封面更大，展开歌词时仍保留且更大', () => {
   const css = fs.readFileSync(path.join(ROOT, 'src/css/views.css'), 'utf8');
-  assert.match(css, /\.np-art \{[^}]*width: min\(100%, 460px\)/, '桌面封面应放大到 460px');
-  assert.match(css, /\.nowplaying\.is-lyrics-open \.np-art \{ width: min\(100%, 520px\); \}/, '展开歌词时封面应更大');
-  assert.match(css, /\.np-art \{ width: min\(66vw, 320px\); \}/, '手机端封面应放大');
+  // v2.2.3 应用户要求长宽再 +10%（460→506，520→572，320→352，200→220）
+  assert.match(css, /\.np-art \{[^}]*width: min\(100%, 506px\)/, '桌面封面应为 506px');
+  assert.match(css, /\.nowplaying\.is-lyrics-open \.np-art \{ width: min\(100%, 572px\); \}/, '展开歌词时封面应为 572px');
+  assert.match(css, /\.np-art \{ width: min\(72\.6vw, 352px\); \}/, '手机端封面应为 352px');
   assert.doesNotMatch(css, /\.nowplaying\.is-lyrics-open \.np-art \{ display: none; \}/, '手机端展开歌词不应把封面藏掉');
-  assert.match(css, /\.nowplaying\.is-lyrics-open \.np-art \{ width: min\(46vw, 200px\); \}/);
+  assert.match(css, /\.nowplaying\.is-lyrics-open \.np-art \{ width: min\(50\.6vw, 220px\); \}/);
 });
 
 /* ------------------------------ 08 禁用双指缩放 ------------------------------ */

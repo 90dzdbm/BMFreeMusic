@@ -13,9 +13,9 @@
  */
 
 import { store } from './store.js';
-import { SOURCE_IMPL, quickAudioCheck, probeDurationMs, classifyDuration } from '../api/sources.js';
+import { SOURCE_IMPL, quickAudioCheck, probeDurationMs, classifyDuration, findAlternatives, findBilibiliAlternative } from '../api/sources.js';
 import { resolveByAnyEnabledLx, getEnabledLxIds } from '../api/lx.js';
-import { markFailed, clearFailed } from './playfail.js';
+import { markFailed, clearFailed, failInfo } from './playfail.js';
 import { pMap } from './util.js';
 
 const cache = new Map(); // key -> { ok, reason, at, url }
@@ -138,27 +138,135 @@ export async function precheckTrack(track, { force = false } = {}) {
 }
 
 /**
+ * 预检未通过时的自动换源：
+ *   1) 先在同组（同名同歌手合并组）其它平台版本里逐个预检，找到可播的立刻用；
+ *   2) 组内都不行（或没有组内版本），跨平台按歌名+歌手+时长匹配候选，逐个预检；
+ *   3) 再不行走 B 站全长音频兜底（数字专辑独占 / 付费曲）。
+ *
+ * 成功时把验证过的播放地址写回 **原 track.extra.preResolved**（4 分钟内 resolveTrack 直接命中，
+ * 点开即播、不再重新解析），同时清除原 track 的失败标记；原 track 的行位置、封面、收藏键都不变。
+ * 返回 { ok, url, swappedTo, via } 供调用方（如搜索页）决定是否同步切换默认角标。
+ */
+export async function autoSwapFailedTrack(track, {
+  siblings = [],
+  totalBudgetMs = 45000,
+  signalCheck = () => true,
+} = {}) {
+  if (!track?.key || track.source === 'local') return { ok: false, reason: '无需换源' };
+  if (track.extra?.preResolved?.url && Date.now() - track.extra.preResolved.at < 4 * 60 * 1000) {
+    return { ok: true, url: track.extra.preResolved.url, reused: true };
+  }
+
+  const deadline = Date.now() + totalBudgetMs;
+  const timeLeft = () => deadline - Date.now();
+  const stillOk = () => timeLeft() > 3000 && signalCheck();
+  const pref = store.settings.prefSources || [];
+  const rank = (s) => { const i = pref.indexOf(s); return i >= 0 ? i : pref.length + 5; };
+
+  const commit = (srcTrack, via) => {
+    const pr = srcTrack.extra?.preResolved;
+    if (!pr?.url) return null;
+    track.extra = {
+      ...(track.extra || {}),
+      preResolved: {
+        url: pr.url,
+        rawUrl: pr.rawUrl || pr.url,
+        viaLx: pr.viaLx || '',
+        swappedToKey: srcTrack.key,
+        at: Date.now(),
+      },
+    };
+    clearFailed(track);
+    const out = { ok: true, reason: '', at: Date.now(), url: pr.url, swapped: true, swappedTo: srcTrack, via };
+    cache.set(track.key, out);
+    return out;
+  };
+
+  // 1) 同组其它平台版本（按偏好排序，全部尝试而不是只试前 3 个；总预算内截止）
+  const sibs = [...siblings]
+    .filter((t) => t && t.key && t.key !== track.key)
+    .sort((a, b) => rank(a.source) - rank(b.source));
+  for (const sib of sibs) {
+    if (!stillOk()) break;
+    const hit = cache.get(sib.key);
+    // 已确定失败过的兄弟版本不再重复烧预算；未测过或之前可播的照常查（走缓存）
+    if (hit && Date.now() - hit.at < TTL && !hit.ok && !hit.soft) continue;
+    const r = await precheckTrack(sib, { force: false });
+    if (r.ok) {
+      const c = commit(sib, 'sibling');
+      if (c) return c;
+    }
+  }
+
+  // 2) 跨平台同名匹配（findAlternatives 内部已做时长护栏与相似度过滤，并按偏好平台排序）
+  if (stillOk()) {
+    try {
+      const alts = await withTimeout(
+        findAlternatives(track),
+        Math.min(12000, Math.max(4000, timeLeft() - 8000)),
+        '换源搜索超时',
+      );
+      for (const cand of (alts || []).slice(0, 5)) {
+        if (!stillOk()) break;
+        const r = await precheckTrack(cand, { force: true });
+        if (r.ok) {
+          const c = commit(cand, 'platform');
+          if (c) return c;
+        }
+      }
+    } catch { /* 继续走 B 站兜底 */ }
+  }
+
+  // 3) B 站全长音频兜底（findBilibiliAlternative 内部已判断是否启用 bilibili）
+  if (track.source !== 'bilibili' && stillOk()) {
+    try {
+      const bili = await withTimeout(
+        findBilibiliAlternative(track, { limit: 2 }),
+        Math.min(10000, Math.max(3500, timeLeft() - 2500)),
+        'B站兜底搜索超时',
+      );
+      for (const cand of (bili || []).slice(0, 2)) {
+        if (!stillOk()) break;
+        const r = await precheckTrack(cand, { force: true });
+        if (r.ok) {
+          const c = commit(cand, 'bilibili');
+          if (c) return c;
+        }
+      }
+    } catch { /* 放弃换源 */ }
+  }
+
+  return { ok: false, reason: failInfo(track)?.reason || '自动换源仍未找到可播源' };
+}
+
+/**
  * 批量预检（并发 4，带取消回调与进度回调）。
  * onProgress(done, total, track, result) 每完成一首调用一次。
  */
 export async function precheckBatch(tracks, {
   concurrency = 4,
   force = false,
+  swap = false,
   shouldContinue = () => true,
   onProgress = () => {},
 } = {}) {
   const list = (tracks || []).filter(Boolean);
   let done = 0;
   let good = 0;
+  let swapped = 0;
   await pMap(list, async (track) => {
     if (!shouldContinue()) return;
-    const r = await precheckTrack(track, { force });
+    let r = await precheckTrack(track, { force });
+    if (!r.ok && swap && shouldContinue()) {
+      const s = await autoSwapFailedTrack(track, { signalCheck: shouldContinue });
+      if (s.ok) { r = s; swapped++; }
+    }
     done++;
     if (r.ok) good++;
-    try { onProgress(done, list.length, track, r, { good, bad: done - good }); } catch { /* noop */ }
+    try { onProgress(done, list.length, track, r, { good, bad: done - good, swapped }); } catch { /* noop */ }
     return r;
   }, concurrency);
-  return { total: list.length, done, good, bad: done - good };
+  return { total: list.length, done, good, bad: done - good, swapped };
 }
 
 export function clearPrecheckCache() {
