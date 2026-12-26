@@ -1,8 +1,8 @@
 {
-    "version":  "2.3.0",
+    "version":  "2.1.0",
     "versionCode":  230,
-    "apk":  "https://github.com/90dzdbm/BMFreeMusic/releases/download/v2.3.0/BMFreeMusic-2.3.0.apk",
+    "apk":  "https://github.com/90dzdbm/BMFreeMusic/releases/download/v2.1.0/BMFreeMusic-2.1.0.apk",
     "size":  708862,
-    "sha256":  "a431aac3088d3f50b494cc698d5770945c30fad27db339e16cc3ad4e4eecb693",
-    "notes":  "v2.3.0：修复《问题.md》全部 10 项问题（队列恢复索引校验、暂停后不再自动跳歌/恢复播放、删除后项不误切歌、暂停预载不计播放、恢复预览与实际一致、recent 合并计数、去重文案、慢搜索路由竞态、进度条拖动冻结同步、手动阅读歌词不被拉回），并重做全屏封面 FLIP/切歌淡入/四槽位歌词/行复用与滑动锚点/rAF 进度循环等动效。"
+    "sha256":  "fe28cd639bf67f06bd4f45c9cb8b9c976e69adf9a17304de2ed8ffad2f80b851",
+    "notes":  "v2.1.0：修复队列恢复索引、暂停后自动跳歌、删除误切歌、恢复预览与实写一致、recent 合并计数等问题；修复慢搜索竞态、进度拖动覆盖、歌词手动阅读被拉回；重做全屏封面 FLIP、四槽位歌词、长列表复用与滑动锚点、共享 rAF 进度循环等动效与性能。"
 }
