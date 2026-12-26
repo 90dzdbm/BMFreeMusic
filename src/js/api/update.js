@@ -45,9 +45,9 @@ const PROXIES = [
   'https://gh-proxy.com/',
 ];
 
-const CURRENT_CODE = 231;
-const CURRENT_NAME = '2.1.1';
-const CURRENT_WINDOWS_NAME = '0.1.0-preview.3';
+const CURRENT_CODE = 232;
+const CURRENT_NAME = '2.1.2';
+const CURRENT_WINDOWS_NAME = '1.0.0';
 
 export function compareWindowsVersion(a, b) {
   const split = (v) => { const [core, pre = ''] = String(v || '').replace(/^v/i, '').split('-'); return { core: core.split('.').map(Number), pre }; };

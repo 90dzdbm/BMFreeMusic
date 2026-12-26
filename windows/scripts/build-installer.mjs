@@ -12,7 +12,7 @@ const outApp = path.join(windowsDir, 'out', 'BMFreeMusic-win32-x64');
 const buildDir = path.join(windowsDir, '.build');
 const installerSrc = path.join(windowsDir, 'installer');
 const csc = 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe';
-const VERSION_LABEL = '0.1.0-preview.3';
+const VERSION_LABEL = '1.0.0';
 
 const log = (...a) => console.log('[build-installer]', ...a);
 

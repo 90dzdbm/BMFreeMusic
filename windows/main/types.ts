@@ -1,4 +1,4 @@
-export const WINDOWS_VERSION = '0.1.0-preview.3';
+export const WINDOWS_VERSION = '1.0.0';
 export const WINDOWS_PACKAGE_VERSION = '0.1.0';
 export const WINDOWS_SCHEME = 'bmfm';
 export const APP_ORIGIN = 'bmfm://app';

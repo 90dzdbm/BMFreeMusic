@@ -14,5 +14,7 @@ if (!tail.includes('t?.finish(false')) throw Error('failure state missing');
 if (!sponsor.includes('无论你是否赞助，<strong>本软件永远免费使用</strong>，开源万岁')) throw Error('free promise changed');
 if (!sponsor.includes('ALL_SOURCE_KEYS.filter') || sponsor.includes('>9<')) throw Error('source count static');
 if (!progress.includes('aria-live')) throw Error('progress not accessible');
-if (!latest.windows || latest.windows.version !== '0.1.0-preview.3') throw Error('windows manifest missing');
+if (!latest.windows || latest.windows.version !== '1.0.0') throw Error('windows manifest missing');
+if (!latest.windows.current || latest.windows.current !== '1.0.0') throw Error('windows current version mismatch');
+if (!latest.apk || !latest.apk.includes('/releases/download/v2.1.2/BMFreeMusic-2.1.2.apk')) throw Error('android download url mismatch');
 console.log('update/sponsor static checks: PASS');

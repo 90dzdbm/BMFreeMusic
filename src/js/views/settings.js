@@ -1,4 +1,4 @@
-/**
+﻿/**
  * views/settings.js — 设置（多级菜单）
  *
  * 一级：只列大分类，点进去是二级页面。
@@ -951,7 +951,7 @@ async function renderPlayback(root) {
    ========================================================================== */
 
 function aboutVersionLabel() {
-  return isWindowsDesktop() ? 'v' + WINDOWS_VERSION_LABEL + ' 桌面预览版' : 'v2.1.1';
+  return isWindowsDesktop() ? 'v' + WINDOWS_VERSION_LABEL + '' : 'v2.1.2';
 }
 
 function winDesktopSettingsHTML() {
