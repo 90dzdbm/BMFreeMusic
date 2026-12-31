@@ -1,18 +1,18 @@
 {
-  "version": "2.3.0",
-  "versionCode": 234,
-  "apk": "https://github.com/90dzdbm/BMFreeMusic/releases/download/v2.3.0/BMFreeMusic-2.3.0.apk",
-  "size": 729895,
-  "sha256": "c760c9a61d1cd8e08d23e9198527bc6bd9f031df2dc688fc6e3adfef15c927ae",
-  "notes": "v2.3.0：修复问题.md 全部 10 项问题；全屏播放页/列表/进度条动效重做；Windows 桌面版同步。versionCode 提高到 234，2.1.x 用户可直接覆盖升级。",
+  "version": "3.0.0",
+  "versionCode": 300,
+  "apk": "https://github.com/90dzdbm/BMFreeMusic/releases/download/v3.0.0/BMFreeMusic-3.0.0.apk",
+  "size": 5218772,
+  "sha256": "9d9eb700ba6c0d417f3531350c430bae561df483f6634b3f7c059a34d40d25c9",
+  "notes": "v3.0.0：新增 SQLite 曲库、自动备份、逐字歌词和 Android Media3 播放。换源优先 B 站和洛雪，并校验歌名、歌手和时长。",
   "windows": {
-    "version": "2.3.0",
-    "current": "2.3.0",
-    "tag": "v2.3.0",
-    "downloadUrl": "https://github.com/90dzdbm/BMFreeMusic/releases/download/v2.3.0/BMFreeMusic-2.3.0-win-x64-setup.exe",
-    "releaseUrl": "https://github.com/90dzdbm/BMFreeMusic/releases/tag/v2.3.0",
-    "size": 118333652,
-    "sha256": "9b0da938a99b8ebcb58b85aa6d07343924c2d3dd2afb07338c82980ffdb35cf9",
-    "notes": "v2.3.0：修复问题.md 全部 10 项问题；全屏播放页/列表/进度条动效重做。"
+    "version": "3.0.0",
+    "current": "3.0.0",
+    "tag": "v3.0.0",
+    "downloadUrl": "https://github.com/90dzdbm/BMFreeMusic/releases/download/v3.0.0/BMFreeMusic-3.0.0-win-x64-setup.exe",
+    "releaseUrl": "https://github.com/90dzdbm/BMFreeMusic/releases/tag/v3.0.0",
+    "size": 119091026,
+    "sha256": "c430cf3a33f1b8b323649e16795cbc201f7f5ef861a8137754d9e23318e84716",
+    "notes": "v3.0.0：新增 SQLite 曲库、自动备份、播放器布局和可选三秒交叉淡化。优化自动换源与 Windows 更新检查。"
   }
 }
