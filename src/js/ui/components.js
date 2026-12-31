@@ -36,7 +36,7 @@ export function coverOf(track, size = 120) {
   if (!track) return placeholderCover();
   if (!track.cover) return placeholderCover();
   if (track.cover.startsWith('data:') || track.cover.startsWith('blob:')) return track.cover;
-  return imgUrl(track.cover);
+  return imgUrl(track.cover, '', size);
 }
 
 const PLACEHOLDER = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(

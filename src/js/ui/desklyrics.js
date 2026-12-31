@@ -16,6 +16,7 @@
 
 import { player } from '../core/player.js';
 import { store } from '../core/store.js';
+import { isWindowsDesktop } from '../platform/detect.js';
 
 let enabled = false;
 let lastIdx = -1;
@@ -35,7 +36,7 @@ function bridge() {
 function currentLine() {
   const lines = player.lyric?.lines || [];
   if (!lines.length) return '';
-  const idx = Math.max(0, player.currentLyricIndex());
+  const idx = player.currentLyricIndex();
   return lines[idx]?.text || '';
 }
 
@@ -137,6 +138,7 @@ export const deskLyrics = {
   },
 
   enable() {
+    if (isWindowsDesktop()) return false;
     if (enabled) return true;
     const b = bridge();
     if (b) {
@@ -155,7 +157,9 @@ export const deskLyrics = {
     lastIdx = -1;
     mountDom();
     offs.push(player.on('time', onTime));
+    offs.push(player.on('seek', onTime));
     offs.push(player.on('lyric', () => { lastIdx = -1; push(); }));
+    offs.push(player.on('lyric-offset', () => { lastIdx = -1; push(); }));
     offs.push(player.on('track', () => { lastIdx = -1; push(); }));
     document.addEventListener('visibilitychange', syncDomVisibility);
     applyDeskLyricsStyle();

@@ -6,11 +6,13 @@
  * 优先用网易云的封面，其次是 QQ，与分组封面策略一致。
  */
 
-import { SOURCE_IMPL } from '../api/sources.js';
+import { searchOne } from '../api/sources.js';
 import { similarity, pMap } from './util.js';
+import { createSharedRequests } from './shared-requests.js';
 
 const memCache = new Map();   // key -> cover url ('' 表示本次会话没找到，不再重试)
 const MAX_CACHE = 1200;
+const coverRequests = createSharedRequests();
 
 function groupKey(track) {
   const name = String(track.name || '').toLowerCase().replace(/\s+/g, '');
@@ -29,13 +31,14 @@ function pickBestCover(list, name, artist) {
   return bestScore >= 0.65 ? best : '';
 }
 
-async function lookupCover(track) {
+async function lookupCover(track, signal) {
   const name = track.name || '';
   const a0 = String(track.artist || '').split(/[\/、,，;；]/)[0].trim();
   const query = `${name} ${a0}`.trim();
   for (const src of ['netease', 'qq']) {
+    if (signal?.aborted) return '';
     try {
-      const list = await SOURCE_IMPL[src]?.search(query, { limit: 6 });
+      const list = await searchOne(src, query, { limit: 6, signal });
       const cover = pickBestCover(list, name, track.artist || '');
       if (cover) return cover;
     } catch { /* 换下一个源 */ }
@@ -47,7 +50,7 @@ async function lookupCover(track) {
  * 补齐一组曲目里缺失的封面（原地写回 track.cover，并对每个补上的曲目回调 onCover）。
  * 同一个会话内同一首歌只查一次。
  */
-export async function backfillCovers(tracks, onCover, { max = 16 } = {}) {
+export async function backfillCovers(tracks, onCover, { max = 16, signal } = {}) {
   if (!Array.isArray(tracks) || !tracks.length) return 0;
   const groups = new Map();
   for (const t of tracks) {
@@ -60,9 +63,16 @@ export async function backfillCovers(tracks, onCover, { max = 16 } = {}) {
   let filled = 0;
 
   await pMap(keys, async (k) => {
+    if (signal?.aborted) return;
     let cover = memCache.get(k);
     if (cover === undefined) {
-      cover = await lookupCover(groups.get(k)[0]);
+      try {
+        cover = await coverRequests(k, (sharedSignal) => lookupCover(groups.get(k)[0], sharedSignal), signal);
+      } catch (error) {
+        if (signal?.aborted) return;
+        throw error;
+      }
+      if (signal?.aborted) return;
       if (memCache.size > MAX_CACHE) memCache.clear();
       memCache.set(k, cover);
     }

@@ -17,11 +17,36 @@ function subscribe(channel) {
 contextBridge.exposeInMainWorld('bmfmDesktop', {
   // 状态与能力
   getCapabilities: () => ipcRenderer.invoke('bmfm:get-capabilities'),
+  downloadTempUsage: () => ipcRenderer.invoke('bmfm:download-temp-usage'),
+  clearDownloadTemp: () => ipcRenderer.invoke('bmfm:clear-download-temp'),
+  acceptRemoteFile: (id) => ipcRenderer.invoke('bmfm:remote-file-accept', id),
+  cancelRemoteFile: (id) => ipcRenderer.invoke('bmfm:remote-file-cancel', id),
+  remoteStatus: () => ipcRenderer.invoke('bmfm:remote-status'),
+  importRemoteIdentity: () => ipcRenderer.invoke('bmfm:remote-import-identity'),
+  startRemote: (host) => ipcRenderer.invoke('bmfm:remote-start', host),
+  stopRemote: () => ipcRenderer.invoke('bmfm:remote-stop'),
+  remoteInvite: () => ipcRenderer.invoke('bmfm:remote-invite'),
+  confirmRemote: (id, accepted) => ipcRenderer.invoke('bmfm:remote-confirm', id, accepted),
+  revokeRemote: (id) => ipcRenderer.invoke('bmfm:remote-revoke', id),
+  onRemotePlayback: subscribe('bmfm:event:remote-playback'),
+  remotePlaybackResult: (id, result) => ipcRenderer.invoke('bmfm:remote-playback-result', id, result),
+  coverCacheUsage: () => ipcRenderer.invoke('bmfm:cover-cache-usage'),
+  clearCoverCache: () => ipcRenderer.invoke('bmfm:clear-cover-cache'),
   loadState: () => ipcRenderer.invoke('bmfm:load-state'),
+  migrationCopies: () => ipcRenderer.invoke('bmfm:migration-copies'),
   saveState: (snapshot) => ipcRenderer.invoke('bmfm:save-state', snapshot),
   flushState: () => ipcRenderer.invoke('bmfm:flush-state'),
+  readCheckpoint: () => ipcRenderer.invoke('bmfm:read-checkpoint'),
+  saveCheckpoint: (value) => ipcRenderer.invoke('bmfm:save-checkpoint', value),
+  webDavStatus: () => ipcRenderer.invoke('bmfm:webdav', 'status', []),
+  configureWebDav: (value) => ipcRenderer.invoke('bmfm:webdav', 'configure', [value]),
+  webDavRequest: (id, method, name, options) => ipcRenderer.invoke('bmfm:webdav', 'request', [id, method, name, options]),
+  cancelWebDavRequest: (id) => ipcRenderer.invoke('bmfm:webdav', 'cancel', [id]),
+  disconnectWebDav: () => ipcRenderer.invoke('bmfm:webdav', 'disconnect', []),
+  privateLibrary: (action, ...args) => ipcRenderer.invoke('bmfm:private-library', action, args),
 
   // 本地文件（只传 ID，主进程保存路径映射）
+  localContentId: (id) => ipcRenderer.invoke('bmfm:local-content-id', id),
   pickAudio: () => ipcRenderer.invoke('bmfm:pick-audio'),
   registerFiles: (items) => ipcRenderer.invoke('bmfm:register-files', items),
   relocateFile: (fileId) => ipcRenderer.invoke('bmfm:relocate-file', fileId),
@@ -42,8 +67,12 @@ contextBridge.exposeInMainWorld('bmfmDesktop', {
 
   // 备份与回滚（返回 'saved' | 'cancelled' 符合接口约定）
   exportBackup: (json, defaultName) => ipcRenderer.invoke('bmfm:export-backup', json, defaultName),
+  saveShareCard: (encoded) => ipcRenderer.invoke('bmfm:save-share-card', encoded),
   importBackup: () => ipcRenderer.invoke('bmfm:import-backup'),
   createRollbackSnapshot: (reason) => ipcRenderer.invoke('bmfm:create-snapshot', reason),
+  createLocalBackup: (kind) => ipcRenderer.invoke('bmfm:create-local-backup', kind),
+  listLocalBackups: () => ipcRenderer.invoke('bmfm:list-local-backups'),
+  readLocalBackup: (id) => ipcRenderer.invoke('bmfm:read-local-backup', id),
   rollbackImport: () => ipcRenderer.invoke('bmfm:rollback-import'),
 
   // 目录与偏好
@@ -69,6 +98,7 @@ contextBridge.exposeInMainWorld('bmfmDesktop', {
 
   // Windows 独立手动更新检查与外链
   checkUpdate: () => ipcRenderer.invoke('bmfm:check-update'),
+  openUpdateLink: (url) => ipcRenderer.invoke('bmfm:open-update-link', url),
   openExternalUrl: (url) => ipcRenderer.invoke('bmfm:open-external', url),
 
   // 启动失败自报：渲染层任何一步抛错都要能弹出原生提示框，而不是停在白屏

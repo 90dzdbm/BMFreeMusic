@@ -1,3 +1,4 @@
+import { matchesSourceTrack } from '../core/source-match.js';
 /**
  * lx.js — 洛雪音乐源（lx-music-source）接入
  *
@@ -13,7 +14,7 @@
  */
 
 import { proxyFetch, proxyJSON, streamUrl, looseJSON } from './gateway.js';
-import { similarity } from '../core/util.js';
+import { createSharedRequests } from '../core/shared-requests.js';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
 const KW_REF = 'https://www.kuwo.cn/';
@@ -137,10 +138,14 @@ function putCache(map, key, val, max = 500) {
   map.set(key, { ...val, at: Date.now() });
 }
 
+function checkAbort(signal) {
+  if (signal?.aborted) throw new DOMException('请求已取消', 'AbortError');
+}
+
 /* ---------------- 底层上游封装 ---------------- */
 
 /** 酷我车机签名直链：支持 128k / 320k，严格剔除时长 < 25s 的提示音 */
-export async function kuwoCarUrl(rid, br = '128kmp3') {
+export async function kuwoCarUrl(rid, br = '128kmp3', signal) {
   const cleanRid = String(rid || '').replace(/^MUSIC_/i, '');
   if (!cleanRid) throw new Error('缺少酷我 rid');
   const ck = `car:${cleanRid}:${br}`;
@@ -154,7 +159,7 @@ export async function kuwoCarUrl(rid, br = '128kmp3') {
     try {
       const api = `https://nmobi.kuwo.cn/mobi.s?f=web&user=0&source=${encodeURIComponent(pkg)}`
         + `&type=convert_url_with_sign&rid=${encodeURIComponent(cleanRid)}&br=${encodeURIComponent(br)}`;
-      const j = await proxyJSON(api, { referer: KW_REF, headers: { 'user-agent': UA }, timeout: 9000 });
+      const j = await proxyJSON(api, { referer: KW_REF, headers: { 'user-agent': UA }, timeout: 9000, signal });
       const u = j?.data?.url || j?.data?.surl || '';
       const dur = Number(j?.data?.duration || 0);
       const bitrate = Number(j?.data?.bitrate || 0);
@@ -166,6 +171,7 @@ export async function kuwoCarUrl(rid, br = '128kmp3') {
       }
       lastErr = new Error(dur > 0 && dur < 25 ? '酷我仅返回试听片段' : `酷我签名未返回链接(code=${j.code})`);
     } catch (e) {
+      checkAbort(signal);
       lastErr = e;
     }
   }
@@ -175,10 +181,10 @@ export async function kuwoCarUrl(rid, br = '128kmp3') {
 }
 
 /** 酷我曲库搜索（轻量版，复用 gateway，不依赖 sources.js 以免循环依赖） */
-async function kuwoSearchLight(keyword, limit = 8) {
+async function kuwoSearchLight(keyword, limit = 8, signal) {
   const url = 'http://search.kuwo.cn/r.s?all=' + encodeURIComponent(keyword)
     + '&ft=music&itemset=web_2013&client=kt&pn=0&rn=' + limit + '&rformat=json&encoding=utf8';
-  const text = (await proxyFetch(url, { referer: KW_REF, headers: { 'user-agent': UA }, timeout: 9000 })).text;
+  const text = (await proxyFetch(url, { referer: KW_REF, headers: { 'user-agent': UA }, timeout: 9000, signal })).text;
   const data = looseJSON(text) || {};
   const clean = (s) => String(s || '').replace(/&nbsp;|&amp;nbsp;|<[^>]+>/g, '').trim();
   return (data.abslist || []).map((it) => ({
@@ -199,10 +205,10 @@ const artistParts = (s) => String(s || '').split(/[\/、,，;；&]+/).map((x) =>
 
 /**
  * 在酷我曲库里找「同一首歌」并用酷我车机链接播放。
- * 匹配准则：歌名+歌手相似度 ≥ 0.74，且原曲时长已知时要求时长差 ≤ 12 秒（避免选到片段/不同版本）。
+ * 匹配准则：校验歌名、歌手和时长，优先选择有时长且最接近原曲的结果。
  */
-export async function matchKuwoTrack(track, br = '128kmp3') {
-  const mk = `kwmatch:${track.name}:${track.artist}:${Math.round(Number(track.duration || 0) / 5000)}:${br}`;
+export async function matchKuwoTrack(track, br = '128kmp3', signal) {
+  const mk = `kwmatch:${track.name}:${track.artist}:${Number(track.duration || 0)}:${br}`;
   const hit = cached(urlCache, mk, CACHE_TTL);
   if (hit) return hit;
   const bad = cached(badCache, mk, BAD_TTL);
@@ -211,41 +217,34 @@ export async function matchKuwoTrack(track, br = '128kmp3') {
   const a0 = artistParts(track.artist)[0] || track.artist || '';
   const keywords = a0 ? [`${track.name} ${a0}`, track.name] : [track.name];
   let best = null;
-  let bestScore = 0;
+  let bestDiff = Infinity;
 
   for (const kw of keywords) {
     try {
-      const list = await kuwoSearchLight(kw, 10);
+      const list = await kuwoSearchLight(kw, 10, signal);
       for (const c of list) {
-        const ns = similarity(track.name, c.name);
-        const as = Math.max(
-          similarity(track.artist, c.artist),
-          ...artistParts(c.artist).map((pa) => similarity(pa, a0 || track.artist)),
-        );
-        let score = ns * 0.68 + as * 0.32;
-        if (ns < 0.68 || as < 0.4) continue;
-        const tDur = Number(track.duration || 0);
-        if (tDur > 30000 && c.duration > 0 && Math.abs(c.duration - tDur) > 12000) score -= 0.35;
-        if (score > bestScore) { bestScore = score; best = c; }
+        if (!matchesSourceTrack(c, track)) continue;
+        const difference = c.duration > 0 ? Math.abs(c.duration - track.duration) : Infinity;
+        if (!best || difference < bestDiff) { bestDiff = difference; best = c; }
       }
-    } catch { /* 换下一个关键词 */ }
-    if (best && bestScore >= 0.85) break;
+    } catch { checkAbort(signal); /* 换下一个关键词 */ }
+    if (bestDiff <= 2000) break;
   }
 
-  if (!best || bestScore < 0.72) {
+  if (!best) {
     const msg = '酷我曲库未找到匹配版本';
     putCache(badCache, mk, { msg });
     throw new Error(msg);
   }
 
-  const res = await kuwoCarUrl(best.rid, br);
+  const res = await kuwoCarUrl(best.rid, br, signal);
   const out = { ...res, matchedKw: best, cover: kwCoverUrl(best.coverRaw) };
   putCache(urlCache, mk, out);
   return out;
 }
 
 /** 星海酷狗：mainHash 必须小写，带 albumId 与 quality */
-async function kxwaKugou(track, quality = '128k') {
+async function kxwaKugou(track, quality = '128k', signal) {
   const mainHash = String(track.extra?.hash || track.extra?.FileHash || track.id || '').toLowerCase();
   if (!mainHash) throw new Error('酷狗曲目缺少 hash');
   const ck = `kgxh:${mainHash}:${quality}`;
@@ -255,7 +254,7 @@ async function kxwaKugou(track, quality = '128k') {
   const q = ['320k', 'flac', '192k', '128k'].includes(quality) ? quality : '128k';
   const api = `${KXWA}?source=kg&mainHash=${encodeURIComponent(mainHash)}&albumId=${encodeURIComponent(albumId)}`
     + `&quality=${encodeURIComponent(q)}&name=${encodeURIComponent(track.name || '')}&singer=${encodeURIComponent(track.artist || '')}`;
-  const j = await proxyJSON(api, { referer: 'https://yy.kxwa.top/', headers: { 'user-agent': UA }, timeout: 10000 });
+  const j = await proxyJSON(api, { referer: 'https://yy.kxwa.top/', headers: { 'user-agent': UA }, timeout: 10000, signal });
   if (Number(j?.code) === 200 && j?.url) return { url: streamUrl(j.url, 'https://www.kugou.com/'), rawUrl: j.url };
   const msg = j?.msg || '星海酷狗未返回地址';
   putCache(badCache, ck, { msg });
@@ -263,7 +262,7 @@ async function kxwaKugou(track, quality = '128k') {
 }
 
 /** 星海咪咕：mid 传 copyrightId */
-async function kxwaMigu(track, quality = '128k') {
+async function kxwaMigu(track, quality = '128k', signal) {
   const mid = String(track.extra?.copyrightId || track.id || '');
   if (!mid) throw new Error('咪咕曲目缺少 copyrightId');
   const ck = `mgxh:${mid}:${quality}`;
@@ -272,7 +271,7 @@ async function kxwaMigu(track, quality = '128k') {
   const q = ['128k', '320k', 'flac'].includes(quality) ? quality : '128k';
   const api = `${KXWA}?source=mg&mid=${encodeURIComponent(mid)}&quality=${q}`
     + `&name=${encodeURIComponent(track.name || '')}&singer=${encodeURIComponent(track.artist || '')}`;
-  const j = await proxyJSON(api, { referer: 'https://yy.kxwa.top/', headers: { 'user-agent': UA }, timeout: 10000 });
+  const j = await proxyJSON(api, { referer: 'https://yy.kxwa.top/', headers: { 'user-agent': UA }, timeout: 10000, signal });
   if (Number(j?.code) === 200 && j?.url) return { url: streamUrl(j.url, 'https://music.migu.cn/'), rawUrl: j.url };
   const msg = j?.msg || '星海咪咕未返回地址';
   putCache(badCache, ck, { msg });
@@ -280,7 +279,7 @@ async function kxwaMigu(track, quality = '128k') {
 }
 
 /** 遇风 QQ 解析：mid 传 songmid，type 标准/高品/无损 */
-async function yuafengQQ(track, high = false) {
+async function yuafengQQ(track, high = false, signal) {
   const mid = String(track.extra?.songmid || track.id || '');
   if (!mid) throw new Error('QQ 曲目缺少 songmid');
   const type = high ? '高品' : '标准';
@@ -290,7 +289,7 @@ async function yuafengQQ(track, high = false) {
   const bad = cached(badCache, ck, BAD_TTL);
   if (bad) throw new Error(bad.msg);
   const api = `${YF}?type=${encodeURIComponent(type)}&mid=${encodeURIComponent(mid)}&apikey=${YF_KEY}`;
-  const j = await proxyJSON(api, { headers: { 'user-agent': UA }, timeout: 10000 });
+  const j = await proxyJSON(api, { headers: { 'user-agent': UA }, timeout: 10000, signal });
   const u = j?.data?.music || '';
   if (Number(j?.code) === 0 && /^https?:\/\//i.test(u)) {
     const res = { url: streamUrl(u, 'https://y.qq.com/'), rawUrl: u };
@@ -322,42 +321,62 @@ export async function resolveByLx(lxId, track, opts = {}) {
   // 多个链路顺序尝试，单个链路超时控制在 12s 内（kuwo 最快，酷狗/QQ 次之）
   const tried = opts._triedSteps instanceof Set ? opts._triedSteps : null;
   for (const step of list) {
+    if (opts.signal?.aborted) throw new DOMException('请求已取消', 'AbortError');
     if (tried && tried.has(step)) continue;
     if (tried) tried.add(step);
+    const controller = new AbortController();
+    const { signal } = controller;
+    const abort = () => controller.abort(opts.signal.reason);
+    opts.signal?.addEventListener('abort', abort, { once: true });
+    let timer;
     try {
-      let timer;
       const task = (async () => {
         switch (step) {
           case 'kw-car':
-            return kuwoCarUrl(track.extra?.rid || track.id, '128kmp3');
+            return kuwoCarUrl(track.extra?.rid || track.id, '128kmp3', signal);
           case 'kw-car-hq':
-            return kuwoCarUrl(track.extra?.rid || track.id, (q === 'exhigh' || q === 'lossless' || q === 'higher') ? '320kmp3' : '128kmp3');
+            return kuwoCarUrl(track.extra?.rid || track.id, (q === 'exhigh' || q === 'lossless' || q === 'higher') ? '320kmp3' : '128kmp3', signal);
           case 'kw-match':
           case 'netease-car':
-            return matchKuwoTrack(track, (q === 'exhigh' || q === 'lossless') ? '320kmp3' : '128kmp3');
+            return matchKuwoTrack(track, (q === 'exhigh' || q === 'lossless') ? '320kmp3' : '128kmp3', signal);
           case 'kg-xh':
-            return kxwaKugou(track, '128k');
+            return kxwaKugou(track, '128k', signal);
           case 'mg-xh':
-            return kxwaMigu(track, '128k');
+            return kxwaMigu(track, '128k', signal);
           case 'tx-yf':
-            return yuafengQQ(track, false);
+            return yuafengQQ(track, false, signal);
           case 'tx-yf-hq':
-            return yuafengQQ(track, true);
+            return yuafengQQ(track, true, signal);
           default:
             return null;
         }
       })();
       const timeoutMs = Number(opts.stepTimeout) > 0 ? Number(opts.stepTimeout) : 8000;
       const res = await Promise.race([
-        task.finally(() => clearTimeout(timer)),
-        new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('链路响应超时')), timeoutMs); }),
+        task,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const error = new Error('链路响应超时');
+            controller.abort(error);
+            reject(error);
+          }, timeoutMs);
+        }),
       ]);
+      checkAbort(signal);
       if (res?.url) {
         const meta = LX_SOURCES.find((s) => s.id === lxId);
-        return { ...res, via: step, lxId, lxName: meta ? meta.name : lxId };
+        const result = { ...res, via: step, lxId, lxName: meta ? meta.name : lxId };
+        if (!opts.accept) return result;
+        const accepted = await opts.accept(result, signal);
+        checkAbort(signal);
+        if (accepted) return accepted;
       }
     } catch (e) {
+      checkAbort(opts.signal);
       errs.push(e?.message || '解析失败');
+    } finally {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', abort);
     }
   }
   throw new Error(errs[0] || `洛雪音源 ${lxId} 解析失败`);
@@ -366,28 +385,53 @@ export async function resolveByLx(lxId, track, opts = {}) {
 /**
  * 跨所有「已启用的洛雪音源」按顺序尝试解析（用于原生平台失败的兜底）。
  */
-export async function resolveByAnyEnabledLx(track, enabledIds, opts = {}) {
+const automaticRequests = createSharedRequests();
+
+export function resolveByAnyEnabledLx(track, enabledIds, opts = {}) {
   const ids = (Array.isArray(enabledIds) ? enabledIds : []).filter((id) => isLxSourceId(id));
+  if (opts.accept) return resolveAutomatic(track, ids, opts);
+  const extra = track.extra || {};
+  const key = JSON.stringify([
+    ids, opts.quality || 'standard', opts.stepTimeout || 8000, opts.totalTimeout || 22000,
+    track.source, track.id, track.variant, track.name, track.artist, track.duration,
+    extra.rid, extra.hash, extra.FileHash, extra.albumId, extra.album_id, extra.albumid,
+    extra.copyrightId, extra.songmid,
+  ]);
+  return automaticRequests(key, (signal) => resolveAutomatic(track, ids, { ...opts, signal }), opts.signal)
+    .then((result) => ({ ...result }));
+}
+
+async function resolveAutomatic(track, ids, opts) {
   const errs = [];
   const triedSteps = new Set();
   const totalBudget = Number(opts.totalTimeout) > 0 ? Number(opts.totalTimeout) : 22000;
   const startedAt = Date.now();
   for (const id of ids) {
+    if (opts.signal?.aborted) throw new DOMException('请求已取消', 'AbortError');
     if (Date.now() - startedAt > totalBudget) {
       errs.push('洛雪音源整体解析超时');
       break;
     }
     const remain = Math.max(2000, totalBudget - (Date.now() - startedAt));
+    let timer;
+    const chain = new AbortController();
+    const stop = () => chain.abort();
+    opts.signal?.addEventListener('abort', stop, { once: true });
     try {
       return await Promise.race([
-        resolveByLx(id, track, { ...opts, _triedSteps: triedSteps }),
-        new Promise((_, rej) => {
-          const t = setTimeout(() => rej(new Error('洛雪解析整体超时')), remain);
-          if (t && typeof t.unref === 'function') t.unref();
+        resolveByLx(id, track, { ...opts, signal: chain.signal, _triedSteps: triedSteps }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            chain.abort();
+            reject(new Error('洛雪解析整体超时'));
+          }, remain);
         }),
       ]);
     } catch (e) {
       errs.push(e?.message || '');
+    } finally {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', stop);
     }
   }
   throw new Error(errs.filter(Boolean).pop() || '所有洛雪音源均未解析成功');

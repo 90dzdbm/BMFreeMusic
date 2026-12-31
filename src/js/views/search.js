@@ -14,9 +14,15 @@ import { player } from '../core/player.js';
 import { icon } from '../ui/icons.js';
 import { toast } from '../ui/toast.js';
 import { precheckTrack, autoSwapFailedTrack } from '../core/precheck.js';
+import { currentPrecheckPolicy } from '../core/precheck-policy.js';
 import { backfillCovers } from '../core/coverfill.js';
 import { failInfo, isHideable } from '../core/playfail.js';
 import { LX_SOURCES, getEnabledLxIds } from '../api/lx.js';
+import { measureList, visibleWindow } from '../ui/list-window.js';
+
+const savedAnchors = new Map();
+const WINDOW_THRESHOLD = 100;
+const PAGE_SIZE = 50;
 
 /** 18 个洛雪源在行内角标里的短名 */
 const LX_SHORT = {
@@ -29,7 +35,7 @@ function lxShort(lx) {
   return LX_SHORT[lx.id] || String(lx.name || lx.id).replace(/音乐源|聚合音源|音源/g, '').slice(0, 4);
 }
 
-export function render(root, params) {
+export function render(root, params, { back = false } = {}) {
   const q = (params.q || '').trim();
 
   if (!q) {
@@ -79,10 +85,16 @@ export function render(root, params) {
         <button class="btn btn--text btn--sm" id="btnReprecheck" title="立即重新自动检测当前全部搜索结果">重检</button>
         <span class="search-toolbar__hint" id="precheckHint">自动预检结果与歌单：无需手动点击，失败的会自动换源或标记</span>
       </div>
-      <div id="resultBody" class="tracklist">${skeletonTracks(10)}</div>
+      <div id="resultBody" class="tracklist" role="list" aria-label="搜索结果">${skeletonTracks(10)}</div>
+      <nav id="resultsPager" class="search-toolbar" aria-label="搜索结果分页" hidden>
+        <button type="button" class="btn btn--outline btn--sm" data-results-page="-1">上一页</button>
+        <span id="resultsPage" aria-live="polite"></span>
+        <button type="button" class="btn btn--outline btn--sm" data-results-page="1">下一页</button>
+      </nav>
     </div>`;
 
   const body = root.querySelector('#resultBody');
+  const pager = root.querySelector('#resultsPager');
   const meta = root.querySelector('#searchMeta');
   const precheckAuto = root.querySelector('#precheckAuto');
   const precheckText = root.querySelector('#precheckText');
@@ -107,7 +119,6 @@ export function render(root, params) {
   let precheckRunId = 0;
   let precheckTimer = null;
   let swappedCount = 0;
-  const swappedPrimary = new Map(); // group.key -> 换源后选中的 track，避免慢速源合并重算 groups 时被重置
   const checkedGroups = new Set(); // 存 group.key，慢速结果合并后 group 对象重建也不丢失已检状态
 
   // 按 group.key 复用行 DOM：结果合并、预检刷新、换源只局部更新变化的行
@@ -123,11 +134,24 @@ export function render(root, params) {
   let scrollTimer = null;
   let mainScroller = null;
   let lastAnchor = null; // 用户主动滚动时记住的「首个可见行」锚点，滚停后据此对齐而不乱跳
+  let routeAnchor = back ? savedAnchors.get(q) : null;
+  const restoresScroll = !!routeAnchor;
+  const rowHeights = new Map();
+  let windowFrame = 0;
+  let resizeObserver = null;
+  let listWidth = 0;
+  let virtual = false;
+  let page = 0;
+  let paginated = false;
+  let visibleRows = [];
+  let offsets;
+  let topSpacer;
+  let bottomSpacer;
 
   const isScrolling = () => Date.now() - lastScrollAt < 180;
 
   function captureAnchor() {
-    if (!mainScroller || typeof body?.querySelectorAll !== 'function' || !body.querySelectorAll('.track')) return null;
+    if (!mainScroller?.scrollTop || typeof body?.querySelectorAll !== 'function') return null;
     const mainRect = mainScroller.getBoundingClientRect?.();
     if (!mainRect) return null;
     const rows = body.querySelectorAll('.track');
@@ -135,7 +159,7 @@ export function render(root, params) {
       if (!row?.dataset?.gkey || row.classList?.contains('is-filtered-out')) continue;
       const r = row.getBoundingClientRect?.();
       if (!r) continue;
-      if (r.bottom > mainRect.top + 70) {
+      if (r.bottom > mainRect.top && r.top < mainRect.bottom) {
         return { key: row.dataset.gkey, offset: r.top - mainRect.top };
       }
     }
@@ -156,6 +180,7 @@ export function render(root, params) {
   }
 
   const onMainScroll = () => {
+    if (virtual) scheduleWindow();
     lastScrollAt = Date.now();
     // 用户正在滚动时记住首个可见行；滚动开始后第一次变化前优先记录当前锚点
     if (!lastAnchor) lastAnchor = captureAnchor();
@@ -205,6 +230,8 @@ export function render(root, params) {
   store.addSearchHistory(q);
 
   let loadToken = 0;
+  let searchController;
+  let searchPending = false;
 
   function currentFailedCount() {
     let n = 0;
@@ -268,11 +295,13 @@ export function render(root, params) {
     const rowHtml = trackRowHTML(g.primary, {
       index: i,
       listId,
+      active: player.current?.key === g.primary.key,
       liked: store.isLiked(g.primary),
       showAlbum: false,
       showSource: false,
     });
     return rowHtml
+      .replace('role="row"', 'role="listitem"')
       .replace(`data-index="${i}"`, `data-index="${i}" data-gkey="${esc(g.key)}"`)
       .replace('<div class="track__album">—</div>', `<div class="track__album track__sources">${cellsForGroup(g, enabledLxListNow())}</div>`);
   }
@@ -294,6 +323,7 @@ export function render(root, params) {
     el.style?.setProperty?.('--i', String(Math.min(i, 12)));
     el.classList.toggle('is-unplayable', !!fail);
     el.classList.toggle('is-filtered-out', !!store.settings.hideUnplayable && isHideable(p));
+    el.classList.toggle('is-selected', body.dataset.selectedGroup === g.key);
 
     const idxEl = el.querySelector('.track__index');
     if (idxEl && !el.classList.contains('is-current') && !el.querySelector('.eq')) {
@@ -394,99 +424,189 @@ export function render(root, params) {
       && typeof body?.insertBefore === 'function'
       && typeof body?.querySelector === 'function';
 
-    // 极简测试桩或首帧 skeleton：走一次整段 HTML；此后同一分组键的行 DOM 全部复用
-    if (!canDomReuse || (!rowsByGroup.size && (body.dataset?.skeleton !== '0'))) {
+    if (!canDomReuse) {
       body.innerHTML = head + groups.map((g, i) => buildRowHTML(g, i)).join('');
       if (body.dataset) body.dataset.skeleton = '0';
-      if (!canDomReuse) return;
-      rowsByGroup.clear();
-      body.querySelectorAll('.track[data-gkey]').forEach((el) => {
-        rowsByGroup.set(el.dataset.gkey, el);
-      });
-      staggerNewRows();
       return;
     }
 
-    const anchor = (isScrolling() && lastAnchor) ? lastAnchor : captureAnchor();
-    const wanted = new Set(groups.map((g) => g.key));
-    const keepAnims = !staggeredDone;
-
-    // 清除 skeleton / empty 等非数据行元素
-    for (const node of Array.from(body.children || [])) {
-      if (node.classList?.contains('track') && node.dataset?.gkey) continue;
-      if (node.classList?.contains('tracklist__head')) continue;
-      node.remove?.();
-    }
-    if (!body.querySelector('.tracklist__head')) body.insertAdjacentHTML('afterbegin', head);
-
-    let staggerIdx = 0;
-    for (let i = 0; i < groups.length; i++) {
-      const g = groups[i];
-      let el = rowsByGroup.get(g.key);
-      const isNew = !el;
-      if (isNew) {
-        const tmp = document.createElement('div');
-        tmp.innerHTML = buildRowHTML(g, i);
-        el = tmp.firstElementChild;
-        rowsByGroup.set(g.key, el);
-      }
-      // 只在「初次进入页面、该行第一次出现时」给前 8 行加错峰，后续补货/预检刷新绝不重播
-      const doStagger = keepAnims && i < 8 && (isNew || !el.dataset.entered) && !isReducedMotion();
-      el.dataset.entered = '1';
-      syncRowElement(el, g, i, doStagger);
-      if (isNew || doStagger) staggerIdx++;
-    }
-    if (staggerIdx) staggeredDone = true;
-
-    // 按目标顺序做最少的 insertBefore 移动
-    let cursor = body.querySelector('.tracklist__head')?.nextElementSibling || body.firstChild;
-    for (let i = 0; i < groups.length; i++) {
-      const el = rowsByGroup.get(groups[i].key);
-      if (!el) continue;
-      if (el === cursor) {
-        cursor = cursor.nextElementSibling;
-      } else {
-        body.insertBefore(el, cursor);
+    const anchor = routeAnchor || ((isScrolling() && lastAnchor) ? lastAnchor : captureAnchor());
+    if (!body.querySelector('.tracklist__head')) {
+      clearMountedRows();
+      body.innerHTML = head;
+      body.dataset.skeleton = '0';
+      topSpacer = document.createElement('div');
+      bottomSpacer = document.createElement('div');
+      for (const spacer of [topSpacer, bottomSpacer]) {
+        spacer.setAttribute('aria-hidden', 'true');
+        body.appendChild(spacer);
       }
     }
+    const useWindows = store.settings.virtualSearchResults !== false;
+    virtual = !!mainScroller && useWindows && groups.length >= WINDOW_THRESHOLD;
+    paginated = !useWindows && groups.length >= WINDOW_THRESHOLD;
+    const hide = store.settings.hideUnplayable;
+    visibleRows = groups.flatMap((group, index) =>
+      hide && isHideable(group.primary) ? [] : [{ group, index }]);
+    updateOffsets();
+
+    const anchorIndex = anchor && offsets.positions.get(anchor.key);
+    const pages = Math.max(1, Math.ceil(visibleRows.length / PAGE_SIZE));
+    if (paginated && Number.isInteger(anchorIndex)) page = Math.floor(anchorIndex / PAGE_SIZE);
+    page = Math.min(page, pages - 1);
+    if (pager) {
+      pager.hidden = !paginated;
+      pager.querySelector('[data-results-page="-1"]').disabled = page === 0;
+      pager.querySelector('[data-results-page="1"]').disabled = page >= pages - 1;
+      pager.querySelector('#resultsPage').textContent = `第 ${page + 1} / ${pages} 页`;
+    }
+    if (virtual && Number.isInteger(anchorIndex)) {
+      mountWindow(offsets.offsets[anchorIndex] - anchor.offset);
+    } else {
+      mountWindow();
+    }
+    restoreAnchor(anchor);
+    if (anchor === routeAnchor && Number.isInteger(anchorIndex)) routeAnchor = null;
+  }
+
+  function updateOffsets() {
+    const width = body.clientWidth;
+    if (width !== listWidth) {
+      listWidth = width;
+      rowHeights.clear();
+    }
+    offsets = measureList(visibleRows.map(({ group }) => group.key), rowHeights, 60);
+  }
+
+  function clearMountedRows() {
+    for (const el of rowsByGroup.values()) {
+      io?.unobserve(el);
+      resizeObserver?.unobserve(el);
+      el.remove();
+    }
+    rowsByGroup.clear();
+  }
+
+  function viewportOffset() {
+    return mainScroller.getBoundingClientRect().top - topSpacer.getBoundingClientRect().top;
+  }
+
+  function mountWindow(scroll = virtual ? viewportOffset() : 0) {
+    if (!offsets || !topSpacer?.isConnected) return;
+    const pageStart = paginated ? page * PAGE_SIZE : 0;
+    const pageEnd = paginated ? Math.min(visibleRows.length, pageStart + PAGE_SIZE) : visibleRows.length;
+    const { start, end, before, after } = virtual
+      ? visibleWindow(offsets, scroll, mainScroller.clientHeight)
+      : { start: pageStart, end: pageEnd, before: 0, after: 0 };
+    const slice = visibleRows.slice(start, end);
+    const wanted = new Set(slice.map(({ group }) => group.key));
+    topSpacer.style.height = `${before}px`;
+    bottomSpacer.style.height = `${after}px`;
 
     for (const [key, el] of rowsByGroup) {
       if (!wanted.has(key)) {
-        el.remove?.();
+        resizeObserver?.unobserve(el);
+        io?.unobserve(el);
+        el.remove();
         rowsByGroup.delete(key);
       }
     }
 
-    // 封面补齐回调绑定到新行
-    for (const g of groups) {
+    let cursor = topSpacer.nextElementSibling;
+    slice.forEach(({ group: g, index }, position) => {
+      let el = rowsByGroup.get(g.key);
+      const isNew = !el;
+      if (isNew) {
+        const tmp = document.createElement('div');
+        tmp.innerHTML = buildRowHTML(g, index);
+        el = tmp.firstElementChild;
+        rowsByGroup.set(g.key, el);
+      }
+      const animate = isNew && !staggeredDone && index < 8 && !isReducedMotion();
+      syncRowElement(el, g, index, animate);
+      el.setAttribute('aria-posinset', String(start + position + 1));
+      el.setAttribute('aria-setsize', String(visibleRows.length));
+      if (el === cursor) cursor = cursor.nextElementSibling;
+      else body.insertBefore(el, cursor);
+      if (isNew) io?.observe(el);
+      if (virtual) resizeObserver?.observe(el);
       for (const t of g.tracks) {
         if (backfilledCovers.get(t.key)) applyCoverToGroup(g, backfilledCovers.get(t.key));
       }
-    }
-
-    if (io) for (const el of rowsByGroup.values()) io.observe(el);
-    restoreAnchor(anchor);
+    });
+    if (slice.length) staggeredDone = true;
   }
 
-  function staggerNewRows() {
-    if (staggeredDone) return;
-    const list = groups.slice(0, 8);
-    list.forEach((g, i) => {
-      if (isReducedMotion()) return;
-      const el = rowsByGroup.get(g.key);
-      if (el) {
-        el.classList.add('row-enter');
-        el.style.animationDelay = `${Math.min(i * 14, 98)}ms`;
-        const tm = setTimeout(() => {
-          enterTimers.delete(tm);
-          el.classList?.remove('row-enter');
-          if (el.style) el.style.animationDelay = '';
-        }, 600);
-        enterTimers.add(tm);
-      }
-      el && (el.dataset.entered = '1');
+  pager?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-results-page]');
+    if (!button || button.disabled) return;
+    page += Number(button.dataset.resultsPage);
+    if (mainScroller) mainScroller.scrollTop = 0;
+    lastAnchor = null;
+    renderRows();
+    const first = visibleRows[page * PAGE_SIZE];
+    if (first) rowsByGroup.get(first.group.key)?.focus({ preventScroll: true });
+  });
+
+  function scheduleWindow() {
+    if (windowFrame || canceled) return;
+    windowFrame = requestAnimationFrame(() => {
+      windowFrame = 0;
+      if (virtual && !canceled) mountWindow();
     });
-    staggeredDone = true;
+  }
+
+  function navigateWindow(event) {
+    if (!virtual || !offsets) return;
+    const row = event.target.closest?.('.track[data-gkey]');
+    const position = offsets.positions.get(row?.dataset.gkey);
+    if (position === undefined) return;
+    const focusableButtons = (element) =>
+      [...element.querySelectorAll('button:not([disabled])')].filter((button) => button.offsetWidth > 0);
+    let step;
+    if (event.key === 'Tab') {
+      const buttons = focusableButtons(row);
+      if (event.shiftKey ? event.target !== row : event.target !== (buttons[buttons.length - 1] || row)) return;
+      step = event.shiftKey ? -1 : 1;
+      const adjacent = visibleRows[position + step];
+      if (!adjacent || rowsByGroup.has(adjacent.group.key)) return;
+    } else if (event.target === row && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+      step = event.key === 'ArrowDown' ? 1 : -1;
+    } else return;
+
+    const next = visibleRows[position + step];
+    if (!next) return;
+    event.preventDefault();
+    if (!rowsByGroup.has(next.group.key)) mountWindow(offsets.offsets[position + step]);
+    const target = rowsByGroup.get(next.group.key);
+    if (!target) return;
+    const buttons = event.key === 'Tab' && event.shiftKey ? focusableButtons(target) : [];
+    (buttons[buttons.length - 1] || target).focus();
+  }
+
+  function measureMountedRows(entries) {
+    if (!virtual || !topSpacer?.isConnected) return;
+    const anchor = captureAnchor();
+    let dirty = listWidth !== body.clientWidth;
+    if (dirty) {
+      listWidth = body.clientWidth;
+      rowHeights.clear();
+    }
+    for (const { target } of entries) {
+      const key = target.dataset.gkey;
+      if (!key || target !== rowsByGroup.get(key)) continue;
+      const height = target.getBoundingClientRect().height;
+      if (height && Math.abs((rowHeights.get(key) || 0) - height) > 0.5) {
+        rowHeights.set(key, height);
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      updateOffsets();
+      const i = anchor && offsets.positions.get(anchor.key);
+      mountWindow(Number.isInteger(i) ? offsets.offsets[i] - anchor.offset : undefined);
+      restoreAnchor(anchor);
+    }
   }
 
   const backfilledCovers = new Map();
@@ -510,8 +630,7 @@ export function render(root, params) {
   function paintNow() {
     if (canceled) return;
     if (!allResults.length) {
-      for (const [, el] of rowsByGroup) el.remove?.();
-      rowsByGroup.clear();
+      clearMountedRows();
       body.innerHTML = `<div class="tracklist">${emptyState({ iconName: 'search', title: '没有找到相关歌曲', desc: '换个关键词试试' })}</div>`;
       if (body.dataset) body.dataset.skeleton = '0';
       baseMeta = '0 条结果';
@@ -523,10 +642,6 @@ export function render(root, params) {
     const grouped = {};
     allResults.forEach((t) => { (grouped[t.source] ||= []).push(t); });
     groups = groupResults(allResults, store.settings.prefSources || [], q);
-    for (const g of groups) {
-      const prev = swappedPrimary.get(g.key);
-      if (prev) g.primary = g.tracks.find((t) => t.key === prev.key) || { ...prev, cover: g.cover || prev.cover };
-    }
     const variants = groups.filter((g) => g.variant).length;
     const summary = Object.entries(grouped)
       .map(([s, arr]) => `${SOURCES[s]?.short || s} ${arr.length}`)
@@ -568,16 +683,28 @@ export function render(root, params) {
 
   /** 渐进式搜索：网易云 + QQ 先出结果，其余音源后补 */
   async function load() {
+    searchController?.abort();
+    searchController = new AbortController();
+    const { signal } = searchController;
     const token = ++loadToken;
+    searchPending = true;
+    if (document.hidden) {
+      searchController.abort();
+      return;
+    }
     const sources = Array.from(activeSources).filter((s) => s !== 'lx');
     const limit = store.settings.searchLimit || settings.searchLimit || 30;
 
     allResults = [];
     groups = [];
+    clearMountedRows();
+    virtual = false;
+    rowHeights.clear();
+    page = 0;
+    if (pager) pager.hidden = true;
     backfilledCovers.clear();
     precheckInfo = '';
     checkedGroups.clear();
-    swappedPrimary.clear();
     swappedCount = 0;
     precheckRunId++;
     if (precheckTimer) { clearTimeout(precheckTimer); precheckTimer = null; }
@@ -595,6 +722,7 @@ export function render(root, params) {
 
     const apply = (partial) => {
       if (token !== loadToken || canceled) return;
+      if (signal.aborted) return;
       const seen = new Set(allResults.map((t) => t.key));
       const extra = (partial || []).filter((t) => t && t.key && !seen.has(t.key));
       allResults = allResults.concat(extra);
@@ -606,14 +734,14 @@ export function render(root, params) {
     const jobs = [];
     if (fastList.length) {
       jobs.push(
-        searchAll(q, { sources: fastList, limit })
+        searchAll(q, { sources: fastList, limit, signal })
           .then((list) => apply(list))
           .catch(() => {}),
       );
     }
     if (slowList.length) {
       jobs.push(
-        searchAll(q, { sources: slowList, limit })
+        searchAll(q, { sources: slowList, limit, signal })
           .then((list) => apply(list))
           .catch(() => {}),
       );
@@ -621,10 +749,10 @@ export function render(root, params) {
 
     await Promise.all(jobs);
 
-    if (token === loadToken && !canceled) {
+    if (token === loadToken && !canceled && !signal.aborted) {
+      searchPending = false;
       if (!allResults.length) {
-        for (const [, el] of rowsByGroup) el.remove?.();
-        rowsByGroup.clear();
+        clearMountedRows();
         body.innerHTML = emptyState({ iconName: 'search', title: '没有找到相关歌曲', desc: '换个关键词试试' });
         if (body.dataset) body.dataset.skeleton = '0';
         baseMeta = '0 条结果';
@@ -634,21 +762,19 @@ export function render(root, params) {
         updatePrecheckStatus('自动预检：无结果可检测', false);
       } else {
         paint();
-        runBackfill().catch(() => {});
+        runBackfill(signal).catch(() => {});
         schedulePrecheck(300);
       }
     }
   }
 
   /** 缺封面的曲目（常见为酷我）用网易云 / QQ 的同首歌封面补齐（按分组键定位行） */
-  async function runBackfill() {
+  async function runBackfill(signal) {
     if (canceled || !allResults.length) return;
-    const trackGroupIdx = new Map();
-    groups.forEach((g, i) => { for (const t of g.tracks) trackGroupIdx.set(t.key, i); });
     await backfillCovers(allResults, (t) => {
-      if (canceled) return;
-      const gi = trackGroupIdx.get(t.key);
-      if (gi === undefined || !groups[gi]) return;
+      if (canceled || signal.aborted) return;
+      const gi = groups.findIndex((group) => group.tracks.some((track) => track.key === t.key));
+      if (gi < 0) return;
       const g = groups[gi];
       backfilledCovers.set(t.key, t.cover);
       if (rowsByGroup.size) {
@@ -661,14 +787,14 @@ export function render(root, params) {
           img.src = coverOf(t);
         }
       }
-    });
+    }, { signal });
   }
 
   /* ------------------------------------------------------------------
      全自动预检：搜索出来自动跑、覆盖全部组、失败自动换同组其它平台版本
      ------------------------------------------------------------------ */
   function schedulePrecheck(delay = 350) {
-    if (canceled || store.settings.precheckEnabled === false) return;
+    if (canceled || !currentPrecheckPolicy(store.settings).enabled) return;
     if (precheckTimer) clearTimeout(precheckTimer);
     precheckTimer = setTimeout(() => {
       precheckTimer = null;
@@ -679,7 +805,8 @@ export function render(root, params) {
 
   async function runPrecheck({ force = false } = {}) {
     if (canceled || !groups.length) return;
-    if (store.settings.precheckEnabled === false && !force) return;
+    const policy = currentPrecheckPolicy(store.settings, force);
+    if (!policy.enabled) return;
 
     if (prechecking) {
       if (!force) return; // 正在跑的循环会继续捡未检查的组
@@ -687,6 +814,7 @@ export function render(root, params) {
       prechecking = false;
     }
     const runId = ++precheckRunId;
+    const active = () => !canceled && runId === precheckRunId && currentPrecheckPolicy(store.settings, force).enabled;
     if (force) checkedGroups.clear();
 
     prechecking = true;
@@ -712,33 +840,36 @@ export function render(root, params) {
       refreshMeta();
     };
 
-    while (!canceled && runId === precheckRunId) {
-      const pending = groups.filter((g) => !checkedGroups.has(g.key));
+    while (active()) {
+      const viewport = mainScroller?.getBoundingClientRect?.();
+      const pending = groups.filter((g) => {
+        if (checkedGroups.has(g.key)) return false;
+        if (policy.all || !viewport) return true;
+        const rect = rowsByGroup.get(g.key)?.getBoundingClientRect?.();
+        return !!rect && rect.bottom > viewport.top && rect.top < viewport.bottom + viewport.height;
+      });
       if (!pending.length) break;
       const batch = pending.slice(0, 10);
       let batchSwapped = false;
       await pMap(batch, async (g) => {
-        if (canceled || runId !== precheckRunId) return;
+        if (!active()) return;
         try {
-          const r = await precheckTrack(g.primary, { force });
-          checkedGroups.add(g.key);
-          if (!r.ok && !canceled && runId === precheckRunId) {
-            // 预检未通过 → 直接自动换源：同组全部其它平台版本（不只前 3 个）→ 跨平台同名匹配 → B 站兜底。
+          const r = await precheckTrack(g.primary, { force, active, signal: searchController?.signal });
+          if (!active()) return;
+          if (!r.ok && active()) {
+            // 预检未通过 → 直接自动换源：优先验证 B 站和洛雪，再验证其它匹配版本。
             const s = await autoSwapFailedTrack(g.primary, {
               siblings: orderVariants(g.tracks.filter((t) => t.key !== g.primary.key)),
-              signalCheck: () => !canceled && runId === precheckRunId,
+              signalCheck: active,
+              signal: searchController?.signal,
             });
-            if (s.ok && s.swappedTo && !canceled && runId === precheckRunId) {
-              const merged = { ...s.swappedTo, cover: g.primary.cover || g.cover || s.swappedTo.cover };
-              if (!g.tracks.some((t) => t.key === merged.key)) g.tracks = [merged, ...g.tracks];
-              if (!allResults.some((t) => t.key === merged.key)) allResults.push(merged);
-              g.primary = merged;
-              swappedPrimary.set(g.key, merged);
-              checkedGroups.add(g.key);
+            if (s.ok && !canceled && runId === precheckRunId) {
               swappedCount++;
               batchSwapped = true;
             }
           }
+          if (!active()) return;
+          checkedGroups.add(g.key);
           reportProgress();
           // 单组预检完只更新对应行，不整页刷新
           if (rowsByGroup.size) {
@@ -747,9 +878,9 @@ export function render(root, params) {
             if (el && idx >= 0) syncRowElement(el, g, idx, false);
           }
         } catch {
-          checkedGroups.add(g.key);
+          if (active()) checkedGroups.add(g.key);
         }
-      }, 5);
+      }, policy.concurrency);
       // 换源可能使 primary 变化，批量结束后复用原行同步一次顺序（带锚点保护）
       if (batchSwapped && !canceled && runId === precheckRunId) renderRows();
     }
@@ -757,10 +888,10 @@ export function render(root, params) {
     if (canceled || runId !== precheckRunId) return;
     prechecking = false;
     const bad = currentFailedCount();
-    const okN = Math.max(0, groups.length - bad);
-    precheckInfo = `自动预检 ✔ ${okN} / ✘ ${bad}`;
+    const total = checkedGroups.size;
+    precheckInfo = `预检 ${total}/${groups.length}`;
     updatePrecheckStatus(
-      `自动预检完成：${okN} 首可播${swappedCount ? ` · 自动换源 ${swappedCount} 首` : ''}${bad ? ` · ${bad} 首暂无可用源` : ''}`,
+      `已预检 ${total} 首${swappedCount ? ` · 自动换源 ${swappedCount} 首` : ''}${bad ? ` · ${bad} 首暂无可用源` : ''}`,
       false,
     );
     if (precheckHint) {
@@ -772,7 +903,8 @@ export function render(root, params) {
   }
 
   /** 用指定洛雪链路播这一组（lxId 为 'auto' 时按用户排序自动挑） */
-  function playWithLx(idx, lxId, chipEl) {
+  function playWithLx(groupKey, lxId, chipEl) {
+    const idx = groups.findIndex((group) => group.key === groupKey);
     const g = groups[idx];
     if (!g?.primary) return;
     const chosen = { ...g.primary, _lxId: lxId };
@@ -788,8 +920,8 @@ export function render(root, params) {
     if (openEl) {
       e.preventDefault();
       e.stopPropagation();
-      const idx = Number(openEl.closest('.track')?.dataset.index);
-      if (!groups[idx]?.primary) return;
+      const groupKey = openEl.closest('.track')?.dataset.gkey;
+      if (!groupKey) return;
       const lxList = getEnabledLxIds(store.settings)
         .map((id) => LX_SOURCES.find((s) => s.id === id))
         .filter(Boolean);
@@ -798,12 +930,12 @@ export function render(root, params) {
         return;
       }
       openMenu(openEl, [
-        { label: '自动选择（按你的排序）', icon: 'sync', onClick: () => playWithLx(idx, 'auto', openEl) },
+        { label: '自动选择（按你的排序）', icon: 'sync', onClick: () => playWithLx(groupKey, 'auto', openEl) },
         { separator: true },
         ...lxList.map((lx) => ({
           label: `${lxShort(lx)} · ${lx.name}`,
           icon: 'link',
-          onClick: () => playWithLx(idx, lx.id, openEl),
+          onClick: () => playWithLx(groupKey, lx.id, openEl),
         })),
       ], { align: 'end' });
       return;
@@ -829,7 +961,7 @@ export function render(root, params) {
         toast('该音源预检未通过，尝试直接播放并在播放中自动换源');
       }
     }
-    const qList = groups.map((x, i) => (i === idx ? chosenTrack : x.primary));
+    const qList = groups.map((x, i) => (i === idx ? { ...chosenTrack, _manualSource: true } : x.primary));
     player.playList(qList, idx);
   });
 
@@ -840,6 +972,7 @@ export function render(root, params) {
       row.classList.toggle('is-filtered-out', next && isHideable({ key: row.dataset.key }));
     });
     toast(next ? '已开启：隐藏无法播放的歌曲' : '已关闭：显示全部歌曲（失败的会带标记）');
+    schedulePaint();
     refreshMeta();
   });
 
@@ -858,7 +991,10 @@ export function render(root, params) {
         if (el) syncRowElement(el, g, i, false);
       }
     });
-    if (touched) refreshMeta();
+    if (touched) {
+      refreshMeta();
+      if (store.settings.hideUnplayable) schedulePaint();
+    }
   };
   const onSetEvt = () => refreshMeta();
   document.addEventListener('bmfm-playfail', onFailEvt);
@@ -920,31 +1056,64 @@ export function render(root, params) {
       }, { root: mainScroller || null, rootMargin: '120px' });
     } catch { io = null; }
   }
+  if (typeof ResizeObserver === 'function' && mainScroller) {
+    resizeObserver = new ResizeObserver(measureMountedRows);
+    resizeObserver.observe(body);
+  }
+  const onFontLoad = () => {
+    rowHeights.clear();
+    if (virtual) renderRows();
+  };
+  document.fonts?.addEventListener?.('loadingdone', onFontLoad);
+  body.addEventListener('keydown', navigateWindow);
 
   // 同步先注册好清理函数并启动加载，绝不把清理函数的注册推迟到搜索完成之后（问题 08）
   const loadPromise = load().catch(() => {});
+  const resumeChecks = () => {
+    if (document.hidden) {
+      searchController?.abort();
+      precheckRunId++;
+      prechecking = false;
+    } else if (searchPending && searchController?.signal.aborted) {
+      void load().catch(() => {});
+    } else schedulePrecheck();
+  };
+  document.addEventListener('visibilitychange', resumeChecks);
+  mainScroller?.addEventListener?.('scroll', resumeChecks, { passive: true });
 
   const cleanup = () => {
     if (canceled) return;
+    const firstPageRow = paginated && page > 0 ? visibleRows[page * PAGE_SIZE]?.group : null;
+    const anchor = routeAnchor || captureAnchor() || (firstPageRow && { key: firstPageRow.key, offset: 0 });
+    savedAnchors.delete(q);
+    if (anchor) savedAnchors.set(q, anchor);
+    if (savedAnchors.size > 60) savedAnchors.delete(savedAnchors.keys().next().value);
     canceled = true;
+    searchController?.abort();
     loadToken++;
     precheckRunId++;
     prechecking = false;
     if (precheckTimer) { clearTimeout(precheckTimer); precheckTimer = null; }
     if (paintTimer) { clearTimeout(paintTimer); paintTimer = null; }
     if (paintRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(paintRaf);
+    if (windowFrame) cancelAnimationFrame(windowFrame);
     paintRaf = 0;
     if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = null; }
     for (const tm of enterTimers) clearTimeout(tm);
     enterTimers.clear();
     io?.disconnect?.();
+    resizeObserver?.disconnect();
+    document.fonts?.removeEventListener?.('loadingdone', onFontLoad);
     mainScroller?.removeEventListener?.('scroll', onMainScroll);
     document.removeEventListener('bmfm-playfail', onFailEvt);
     document.removeEventListener('bmfm-settings', onSetEvt);
+    document.removeEventListener('visibilitychange', resumeChecks);
+    mainScroller?.removeEventListener?.('scroll', resumeChecks);
     document.removeEventListener('click', onDocFoldClick);
     document.removeEventListener('keydown', onFoldKeydown);
   };
   cleanup.done = loadPromise;
+  cleanup.restoresScroll = restoresScroll;
   return cleanup;
 }
 

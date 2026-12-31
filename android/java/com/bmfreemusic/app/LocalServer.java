@@ -53,9 +53,27 @@ public class LocalServer {
      */
     private static final int DEFAULT_PORT = 18321;
     private static final int PORT_TRIES = 10;
+    private static LocalServer shared;
+
+    /** Playback URLs remain valid when Android replaces the Activity or its WebView. */
+    static synchronized LocalServer forProcess(Context context) throws IOException {
+        if (shared == null) {
+            LocalServer started = new LocalServer(context.getApplicationContext());
+            started.start();
+            shared = started;
+        }
+        return shared;
+    }
 
     private final Context ctx;
     private ServerSocket server;
+    final CoverCache coverCache;
+    private volatile PrivateLibraryBridge privateLibrary;
+
+    synchronized PrivateLibraryBridge privateLibrary() {
+        if (privateLibrary == null) privateLibrary = PrivateLibraryBridge.create(ctx);
+        return privateLibrary;
+    }
     private ExecutorService pool;
     private volatile boolean running = true;
     /** 实际监听的端口（MainActivity 需要用来拼媒体地址） */
@@ -63,6 +81,7 @@ public class LocalServer {
 
     public LocalServer(Context c) {
         this.ctx = c;
+        this.coverCache = new CoverCache(c.getCacheDir());
         installRelaxedSSL();
     }
 
@@ -153,6 +172,13 @@ public class LocalServer {
             return;
         }
         if (path.equals("/api/local")) { handleLocal(req, out); return; }
+        if (path.equals("/api/device-audio")) { handleDeviceAudio(req, out); return; }
+        if (path.startsWith("/api/private-media/")) {
+            PrivateLibraryBridge bridge = privateLibrary;
+            if (bridge == null || !bridge.serve(path.substring("/api/private-media/".length()), req.method,
+                    req.header("range"), out)) writeText(out, 404, "media unavailable");
+            return;
+        }
         if (path.equals("/api/media")) { handleMedia(req, out); return; }
         if (path.equals("/api/aggr/search")) { handleAggrSearch(req, out); return; }
         if (path.equals("/api/aggr/play")) { handleAggrPlay(req, out); return; }
@@ -161,6 +187,65 @@ public class LocalServer {
             return;
         }
         serveAsset(path, out);
+    }
+
+    private void handleDeviceAudio(Request req, OutputStream out) throws IOException {
+        String raw = req.query.get("uri");
+        if (raw == null) { writeText(out, 400, "missing uri"); return; }
+        android.net.Uri uri = android.net.Uri.parse(raw);
+        boolean allowed = false;
+        if ("content".equals(uri.getScheme())) {
+            for (android.content.UriPermission grant : ctx.getContentResolver().getPersistedUriPermissions()) {
+                if (grant.isReadPermission() && grant.getUri().equals(uri)) { allowed = true; break; }
+            }
+        }
+        if (!allowed) { writeText(out, 404, "audio not available"); return; }
+        android.content.res.AssetFileDescriptor asset;
+        try { asset = ctx.getContentResolver().openAssetFileDescriptor(uri, "r"); }
+        catch (Exception failure) { writeText(out, 404, "audio not available"); return; }
+        if (asset == null) { writeText(out, 404, "audio not available"); return; }
+        try (android.content.res.AssetFileDescriptor descriptor = asset; InputStream in = descriptor.createInputStream()) {
+            long total = descriptor.getLength();
+            long start = 0;
+            long end = total - 1;
+            boolean partial = false;
+            String range = req.header("range");
+            if (total > 0 && range != null && range.startsWith("bytes=")) {
+                String[] parts = range.substring(6).split("-", -1);
+                try {
+                    if (parts.length != 2) throw new NumberFormatException();
+                    start = parts[0].isEmpty() ? Math.max(0, total - Long.parseLong(parts[1])) : Long.parseLong(parts[0]);
+                    if (!parts[0].isEmpty() && !parts[1].isEmpty()) end = Math.min(end, Long.parseLong(parts[1]));
+                    if (start < 0 || start > end) throw new NumberFormatException();
+                } catch (NumberFormatException invalid) {
+                    writeText(out, 416, "range not satisfiable"); return;
+                }
+                for (long remaining = start; remaining > 0; ) {
+                    long skipped = in.skip(remaining);
+                    if (skipped <= 0) { writeText(out, 416, "range not available"); return; }
+                    remaining -= skipped;
+                }
+                partial = true;
+            }
+            String mime = ctx.getContentResolver().getType(uri);
+            if (mime == null || !mime.matches("audio/[a-zA-Z0-9.+_-]+")) mime = "application/octet-stream";
+            long length = total < 0 ? -1 : end - start + 1;
+            String headers = "HTTP/1.1 " + (partial ? "206 Partial Content" : "200 OK") + "\r\n"
+                    + "Content-Type: " + mime + "\r\nCache-Control: private, no-store\r\n"
+                    + (length >= 0 ? "Content-Length: " + length + "\r\nAccept-Ranges: bytes\r\n" : "")
+                    + (partial ? "Content-Range: bytes " + start + "-" + end + "/" + total + "\r\n" : "")
+                    + "Connection: close\r\n\r\n";
+            out.write(headers.getBytes("UTF-8"));
+            if ("HEAD".equals(req.method)) return;
+            byte[] buffer = new byte[16384];
+            long remaining = length;
+            while (remaining != 0) {
+                int read = in.read(buffer, 0, remaining < 0 ? buffer.length : (int) Math.min(remaining, buffer.length));
+                if (read < 0) break;
+                out.write(buffer, 0, read);
+                if (remaining > 0) remaining -= read;
+            }
+        }
     }
 
     /* ======================================================================
@@ -432,12 +517,39 @@ public class LocalServer {
         if (target == null) { writeText(out, 400, "missing u"); return; }
         if (!Proxy.isSafeTarget(target)) { writeText(out, 400, "blocked"); return; }
 
+        int size = 0;
+        try { size = Math.min(1024, Integer.parseInt(req.query.getOrDefault("size", "0"))); }
+        catch (NumberFormatException ignored) { }
+        String key = size > 0 ? CoverCache.key(target, referer, size) : null;
+        long generation = coverCache.generation();
         try {
-            Proxy.Result r = Proxy.fetch(target, referer, null, "GET", null, null);
-            Map<String, String> h = new HashMap<>();
-            h.put("content-type", r.contentType == null ? "image/jpeg" : r.contentType);
-            h.put("cache-control", "public, max-age=86400");
-            writeResponse(out, r.status == 0 ? 200 : r.status, h, r.body);
+            Map<String, String> headers = new HashMap<>();
+            if (key != null) {
+                byte[] hit = coverCache.get(key);
+                if (hit != null) {
+                    headers.put("content-type", "image/webp");
+                    headers.put("cache-control", "no-store");
+                    writeResponse(out, 200, headers, hit);
+                    return;
+                }
+            }
+            Proxy.Result result = Proxy.fetch(target, referer, null, "GET", null, null);
+            int status = result.status == 0 ? 200 : result.status;
+            String type = result.contentType == null ? "image/jpeg" : result.contentType;
+            byte[] body = result.body;
+            if (key != null && status == 200 && type.startsWith("image/") && body != null) {
+                byte[] thumb = null;
+                try { thumb = CoverCache.thumbnail(body, size); }
+                catch (RuntimeException ignored) { /* Keep the upstream image. */ }
+                if (thumb != null) {
+                    coverCache.put(key, thumb, generation);
+                    body = thumb;
+                    type = "image/webp";
+                }
+            }
+            headers.put("content-type", type);
+            headers.put("cache-control", key == null && status == 200 ? "public, max-age=86400" : "no-store");
+            writeResponse(out, status, headers, body);
         } catch (Exception e) {
             writeText(out, 502, "image failed");
         }

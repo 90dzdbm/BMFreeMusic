@@ -15,6 +15,7 @@ import { openDialog, closeDialog } from '../ui/components.js';
 import { icon } from '../ui/icons.js';
 import { taskbar } from '../ui/taskbar.js';
 import { proxyFetch } from './gateway.js';
+import { isWindowsDesktop } from '../platform/detect.js';
 
 const REPO = '90dzdbm/BMFreeMusic';
 const BRANCH = 'main';
@@ -43,8 +44,8 @@ const PROXIES = [
   'https://gh-proxy.com/',
 ];
 
-const CURRENT_CODE = 234;
-const CURRENT_NAME = '2.3.0';
+const CURRENT_CODE = 300;
+export const CURRENT_NAME = '3.0.0';
 
 /* ------------------------------------------------------------------ */
 
@@ -170,6 +171,7 @@ function showGithubUnreachable() {
 /* ------------------------------------------------------------------ */
 
 export async function checkUpdate({ silent = true, onStep } = {}) {
+  if (isWindowsDesktop()) return checkDesktopUpdate({ silent, onStep });
   let hit;
   try {
     hit = await fetchLatest(onStep);
@@ -178,9 +180,8 @@ export async function checkUpdate({ silent = true, onStep } = {}) {
   }
 
   if (!hit) {
-    if (!silent) toast('检查更新失败，请稍后再试');
-    else showGithubUnreachable();
-    return null;
+    if (!silent) showGithubUnreachable();
+    return { status: 'failed' };
   }
 
   const { data, base } = hit;
@@ -193,11 +194,68 @@ export async function checkUpdate({ silent = true, onStep } = {}) {
 
   if (!newer) {
     if (!silent) toast(`已是最新版本 v${CURRENT_NAME}`);
-    return null;
+    return { status: 'current' };
   }
 
   showUpdateDialog(data, base, hit.via);
-  return data;
+  return { status: 'available', data };
+}
+
+const RELEASES_PAGE = `https://github.com/${REPO}/releases`;
+
+function desktopLink(raw, filename) {
+  if (!raw) return '';
+  try {
+    const url = new URL(raw);
+    if (url.origin !== 'https://github.com' || url.username || url.password || url.search) return '';
+    const path = url.pathname.split('/');
+    if (path[1] !== '90dzdbm' || path[2] !== 'BMFreeMusic' || path[3] !== 'releases') return '';
+    const validTag = (value) => /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(value || '');
+    if (filename) return path.length === 7 && path[4] === 'download' && validTag(path[5]) && path[6] === filename ? url.href : '';
+    return path.length === 4 || (path.length === 6 && path[4] === 'tag' && validTag(path[5])) ? url.href : '';
+  } catch { return ''; }
+}
+
+async function checkDesktopUpdate({ silent, onStep }) {
+  const desktop = globalThis.window?.bmfmDesktop;
+  onStep?.('正在检查 Windows 版本…');
+  let update;
+  try { update = await desktop?.checkUpdate(); } catch { /* report through the Windows UI */ }
+  if (!update?.ok) {
+    if (!silent) toastError('无法检查 Windows 更新，请稍后重试');
+    return { status: 'failed' };
+  }
+  if (!update.hasUpdate) {
+    if (!silent) toast(`已是最新版本 v${update.current}`);
+    return { status: 'current' };
+  }
+  if (!/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(update.latest || '')) {
+    if (!silent) toastError('Windows 更新清单中的版本无效');
+    return { status: 'failed' };
+  }
+  const download = desktopLink(update.downloadUrl, `BMFreeMusic-${update.latest}-win-x64-setup.exe`);
+  const release = desktopLink(update.releaseUrl) || RELEASES_PAGE;
+  openDialog({
+    title: '发现 Windows 新版本',
+    width: 480,
+    bodyHTML: `
+      <div class="update-dialog">
+        <p class="update-dialog__row">v${escapeHtml(update.latest)} · 当前 v${escapeHtml(update.current)}</p>
+        ${update.notes ? `<div class="update-dialog__notes">${String(update.notes).split('\n').map((line) =>
+          `<p>${escapeHtml(line)}</p>`).join('')}</div>` : ''}
+      </div>`,
+    actions: [
+      { label: '以后再说', variant: 'text' },
+      { label: download ? '下载 Windows 安装包' : '查看 Windows 发布页', variant: 'filled', onClick: async () => {
+        try {
+          const result = await desktop.openUpdateLink(download || release);
+          if (result?.ok) return;
+        } catch { /* provide feedback when the system browser cannot be opened */ }
+        toastError('无法打开 Windows 更新链接');
+      } },
+    ],
+  });
+  return { status: 'available', data: update };
 }
 
 function showUpdateDialog(data, base, via) {
@@ -234,6 +292,7 @@ function showUpdateDialog(data, base, via) {
 /* ------------------------------------------------------------------ */
 
 function startDownload(data, base, via) {
+  if (isWindowsDesktop()) return;
   let url = String((via === 'gitee' && data.giteeApk ? data.giteeApk : data.apk) || '').trim();
   if (!url) {
     toastError('更新地址缺失');
@@ -269,24 +328,32 @@ function escapeHtml(s) {
 
 /* ------------------------------------------------------------------ */
 
-/** 启动时调用：有缓存就不重复请求（12 小时内一次） */
+let pendingCheck;
+
+export function runUpdateCheck({ silent = false } = {}) {
+  if (pendingCheck) return pendingCheck;
+  const t = taskbar.push('正在检查更新', { indeterminate: true });
+  pendingCheck = checkUpdate({ silent, onStep: (msg) => t.setMessage(msg) }).then((result) => {
+    if (result.status === 'failed') t.fail('检查更新失败');
+    else {
+      store.setSettings({ lastUpdateCheck: Date.now() });
+      t.done(result.status === 'available' ? '检查到新版本' : '已是最新版本');
+    }
+    return result;
+  }).catch(() => {
+    t.fail('检查更新失败');
+    return { status: 'failed' };
+  }).finally(() => { pendingCheck = null; });
+  return pendingCheck;
+}
+
+/** 启动时调用：成功检查后 12 小时内不重复请求。 */
 export function initUpdateCheck() {
   const last = store.settings.lastUpdateCheck || 0;
   if (Date.now() - last < 12 * 3600 * 1000) return;
   setTimeout(() => {
-    const t = taskbar.push('正在检查更新', { indeterminate: true });
-    checkUpdate({
-      silent: true,
-      onStep: (msg) => t.setMessage(msg),
-    }).then((r) => {
-      if (r) {
-        store.setSettings({ lastUpdateCheck: Date.now() });
-        t.done('检查到新版本');
-      } else {
-        t.done('已是最新版本');
-      }
-    }).catch(() => {
-      t.fail('检查更新失败');
-    });
+    if (Date.now() - (store.settings.lastUpdateCheck || 0) >= 12 * 3600 * 1000) {
+      void runUpdateCheck({ silent: true });
+    }
   }, 2600);
 }

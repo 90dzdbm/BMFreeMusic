@@ -23,9 +23,9 @@ export function onPlayfailChange(fn) {
   return () => listeners.delete(fn);
 }
 
-function notify(track, failedNow, reason) {
+function notify(track, failedNow, reason, meta) {
   for (const fn of listeners) {
-    try { fn(track, failedNow, reason); } catch { /* 监听器异常不影响主流程 */ }
+    try { fn(track, failedNow, reason, meta); } catch { /* 监听器异常不影响主流程 */ }
   }
 }
 

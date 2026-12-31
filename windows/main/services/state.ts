@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { StateFileDocument, StateSnapshot } from '../types';
+import { SQLiteLibrary, initSQLiteRuntime, withoutPrivateFields } from './sqlite-library';
 
 const MAX_STATE_BYTES = 32 * 1024 * 1024;
 
@@ -72,6 +73,7 @@ export interface SaveStateInput {
 export interface SaveResult {
   ok: boolean;
   stale?: boolean;
+  conflict?: boolean;
   revision: number;
   seq?: number;
   savedAt?: number;
@@ -84,19 +86,75 @@ export class StateService {
   readonly lastGoodPath: string;
   readonly accountsPath: string;
   readonly rollbackDir: string;
+  readonly libraryPath: string;
 
   private revision = 0;
   private readonly clientSeq = new Map<string, number>();
   private chain: Promise<unknown> = Promise.resolve();
+  private database: SQLiteLibrary | null = null;
+  private databaseUnavailable = false;
+  private recoveredFrom: string | undefined;
 
-  constructor(userDataDir: string) {
+  constructor(userDataDir: string, runtime?: Awaited<ReturnType<typeof initSQLiteRuntime>> | null) {
     this.dataDir = path.join(userDataDir, 'data');
     this.statePath = path.join(this.dataDir, 'state.json');
     this.lastGoodPath = path.join(this.dataDir, 'state.last-good.json');
     this.accountsPath = path.join(this.dataDir, 'accounts.json');
     this.rollbackDir = path.join(this.dataDir, 'rollback');
+    this.libraryPath = path.join(this.dataDir, 'library.sqlite');
     fs.mkdirSync(this.dataDir, { recursive: true });
+    this.databaseUnavailable = runtime === null;
+    if (runtime) {
+      try {
+        const existed = fs.existsSync(this.libraryPath);
+        const database = new SQLiteLibrary(runtime, this.libraryPath);
+        const saved = database.read();
+        if (existed && !saved) throw new Error('现有数据库缺少有效曲库记录');
+        if (!saved) {
+          const legacy = this.readLegacyCopies();
+          if (legacy.length) {
+            const primary = legacy[0];
+            database.write(primary.document, { ...primary.inlineAccounts, ...this.readAccounts() }, legacy.map(({ id, document }) => ({
+              id, savedAt: document.savedAt, state: document.state,
+            })));
+            if (primary.id === 'state.last-good.json') this.recoveredFrom = primary.id;
+          } else if ([this.statePath, this.lastGoodPath, this.accountsPath].some((file) => fs.existsSync(file))) {
+            throw new Error('旧曲库未找到可迁移的有效状态');
+          }
+        }
+        this.database = database;
+      } catch (error) {
+        this.databaseUnavailable = true;
+        console.warn('[state] Windows 曲库只读', error instanceof Error ? error.message : String(error));
+      }
+    }
     this.loadState();
+  }
+
+  get storagePath(): string {
+    return this.database ? this.libraryPath : this.statePath;
+  }
+
+  migrationCopies() {
+    return this.database?.recoveryCopies() ?? [];
+  }
+
+  private readLegacyCopies(): Array<{ id: string; document: StateFileDocument; inlineAccounts: Record<string, unknown> }> {
+    return [this.statePath, this.lastGoodPath].flatMap((file) => {
+      const document = this.readJsonSafe(file);
+      return this.isValidStateDoc(document) ? [{
+        id: path.basename(file),
+        inlineAccounts: isPlainObject(document.state.accounts) ? document.state.accounts : {},
+        document: {
+          schema: 1, revision: Number(document.revision), seq: Number(document.seq) || 0,
+          savedAt: Number(document.savedAt) || 0, clientId: String(document.clientId || 'legacy'),
+          state: (() => {
+            const { accounts: _ignored, ...state } = document.state;
+            return state;
+          })(),
+        },
+      }] : [];
+    });
   }
 
   private readJsonSafe(filePath: string): Record<string, unknown> | null {
@@ -126,6 +184,17 @@ export class StateService {
   }
 
   loadState(): StateSnapshot {
+    if (this.database) {
+      const saved = this.database.read();
+      if (saved) {
+        const { document, accounts } = saved;
+        this.revision = document.revision;
+        return { state: document.state, accounts, revision: this.revision, seq: document.seq,
+          savedAt: document.savedAt, recoveredFrom: this.recoveredFrom, storage: 'sqlite' };
+      }
+      return { state: null, accounts: {}, revision: 0, seq: 0, savedAt: 0, storage: 'sqlite' };
+    }
+    const storage = this.databaseUnavailable ? 'read-only' : undefined;
     const primary = this.readJsonSafe(this.statePath);
     if (this.isValidStateDoc(primary)) {
       this.revision = Math.max(this.revision, Number(primary.revision) || 0);
@@ -135,6 +204,7 @@ export class StateService {
         revision: this.revision,
         seq: Number(primary.seq ?? 0),
         savedAt: Number(primary.savedAt) || 0,
+        storage,
       };
     }
 
@@ -148,10 +218,11 @@ export class StateService {
         seq: Number(backup.seq ?? 0),
         savedAt: Number(backup.savedAt) || 0,
         recoveredFrom: 'state.last-good.json',
+        storage,
       };
     }
 
-    return { state: null, accounts: {}, revision: this.revision, seq: 0, savedAt: 0 };
+    return { state: null, accounts: {}, revision: this.revision, seq: 0, savedAt: 0, storage };
   }
 
   /** 串行排队写：严格按调用顺序执行，单次失败不阻断后续写入 */
@@ -164,6 +235,9 @@ export class StateService {
   }
 
   private writeOnce(payload: SaveStateInput): SaveResult {
+    if (this.databaseUnavailable) {
+      return { ok: false, revision: this.revision, reason: '数据库未能打开，旧曲库已保留。请检查空间和数据目录后重启，或先导出备份。' };
+    }
     if (!payload || payload.schema !== 1 || !isPlainObject(payload.state)) {
       return { ok: false, revision: this.revision, reason: '非法的保存负载' };
     }
@@ -175,6 +249,9 @@ export class StateService {
     }
 
     const lastSeqForClient = this.clientSeq.get(cid) ?? -1;
+    if (this.database && (baseRevision !== this.revision || seq <= lastSeqForClient)) {
+      return { ok: false, stale: true, conflict: true, revision: this.revision, reason: '曲库在其他会话中已更新，请导出未保存的数据或重启后重新编辑。' };
+    }
     if (seq <= lastSeqForClient) {
       return { ok: false, stale: true, revision: this.revision, reason: '拒绝过期写入（序号未递增）' };
     }
@@ -189,6 +266,21 @@ export class StateService {
     }
     const stateObj = JSON.parse(serialized) as Record<string, unknown>;
     const { accounts, ...restState } = stateObj;
+    const nextRev = this.revision + 1;
+    const savedAt = Date.now();
+    const doc: StateFileDocument = { schema: 1, revision: nextRev, seq, clientId: cid, savedAt, state: restState };
+
+    if (this.database) {
+      try {
+        this.database.write(doc, isPlainObject(accounts) ? accounts : (this.database.read()?.accounts ?? {}));
+      } catch (error) {
+        console.warn('[state] Windows 曲库保存失败', error instanceof Error ? error.message : String(error));
+        return { ok: false, revision: this.revision, reason: '数据库保存失败。原有曲库已保留，请检查可用空间后重试。' };
+      }
+      this.revision = nextRev;
+      this.clientSeq.set(cid, seq);
+      return { ok: true, revision: this.revision, seq, savedAt };
+    }
 
     // 写入前把上一份已验证良好的 state.json 存为 state.last-good.json
     const prevPrimary = this.readJsonSafe(this.statePath);
@@ -200,16 +292,6 @@ export class StateService {
       }
     }
 
-    const nextRev = this.revision + 1;
-    const savedAt = Date.now();
-    const doc: StateFileDocument = {
-      schema: 1,
-      revision: nextRev,
-      seq,
-      clientId: cid,
-      savedAt,
-      state: restState,
-    };
     atomicWriteFileSync(this.statePath, JSON.stringify(doc));
 
     if (isPlainObject(accounts)) {
@@ -230,7 +312,7 @@ export class StateService {
     const snap = this.loadState();
     const createdAt = Date.now();
     const id = `rb_${createdAt.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    const record = { id, reason, createdAt, snapshot: snap };
+    const record = { id, reason, createdAt, snapshot: withoutPrivateFields(snap) };
     fs.mkdirSync(this.rollbackDir, { recursive: true });
     atomicWriteFileSync(path.join(this.rollbackDir, 'latest-import-backup.json'), JSON.stringify(record));
     atomicWriteFileSync(path.join(this.rollbackDir, `${id}.json`), JSON.stringify(record));
@@ -258,7 +340,7 @@ export class StateService {
     if (!snap || !isPlainObject(snap.state)) {
       return { ok: false, reason: '还没有可回滚的导入快照' };
     }
-    const merged = { ...snap.state, accounts: isPlainObject(snap.accounts) ? snap.accounts : {} };
+    const merged = { ...snap.state, accounts: this.loadState().accounts };
     const res = this.writeOnce({
       schema: 1,
       baseRevision: this.revision,

@@ -1,3 +1,5 @@
+import { isWindowsDesktop } from '../platform/detect.js';
+import { playbackCapabilities } from '../platform/playback-capabilities.js';
 /**
  * views/settings.js — 设置（多级菜单）
  *
@@ -25,6 +27,17 @@ import { player } from '../core/player.js';
 import { LX_SOURCES, ALL_LX_SOURCE_IDS, DEFAULT_LX_SOURCES, LX_REPO_URL, resolveByLx } from '../api/lx.js';
 import { quickAudioCheck, SOURCE_IMPL } from '../api/sources.js';
 import { pMap } from '../core/util.js';
+import { precheckMode } from '../core/precheck-policy.js';
+import { compareBackupList, makeBackupDocument, readBackupDocument } from '../core/storage/backup.js';
+import { saveEngineHandoff } from '../platform/android-audio.js';
+import { PLAYBACK_LAYOUTS, playbackLayout } from '../ui/player-appearance.js';
+import { CURRENT_NAME, runUpdateCheck } from '../api/update.js';
+import { clearLyricCache, lyricCacheLimit, lyricCacheUsage } from '../core/lyrics/cache.js';
+import { LYRIC_CHOICES, LYRIC_VISIBILITY, lyricChoice } from '../core/lyrics/appearance.js';
+import { webDavAvailable } from '../platform/webdav.js';
+import { renderSyncSettings } from './sync-settings.js';
+import { renderRemoteSettings } from './remote-settings.js';
+import { renderRemoteControl } from './remote-control.js';
 
 const PAGES = [
   { key: 'appearance', label: '外观', desc: '主题、配色、开屏页、播放器样式', icon: 'palette' },
@@ -44,6 +57,9 @@ export async function render(root, params = {}) {
   if (page === 'playback') return renderPlayback(root);
   if (page === 'data') return renderData(root);
   if (page === 'about') return renderAbout(root);
+  if (page === 'sync') return renderSyncSettings(root);
+  if (page === 'remote' && window.bmfmDesktop?.remoteStatus) return renderRemoteSettings(root, window.bmfmDesktop);
+  if (page === 'remote' && window.BMFMAndroid?.remoteRequest) return renderRemoteControl(root);
   return renderIndex(root);
 }
 
@@ -64,7 +80,7 @@ async function renderIndex(root) {
 
       <div class="settings-group">
         <div class="settings-group__head">分类</div>
-        ${PAGES.map((p, i) => `
+        ${[...PAGES, ...(window.bmfmDesktop?.remoteStatus ? [{ key: 'remote', label: '局域网遥控', desc: '配对设备与管理连接', icon: 'sync' }] : window.BMFMAndroid?.remoteRequest ? [{ key: 'remote', label: '控制电脑', desc: '连接已配对的 Windows 播放器', icon: 'sync' }] : []), ...(webDavAvailable() ? [{ key: 'sync', label: 'WebDAV 同步', desc: '连接、预览与同步状态', icon: 'sync' }] : [])].map((p, i) => `
           <a class="setting-row setting-row--link" href="#/settings/${p.key}" data-link
              style="text-decoration:none;${i ? 'border-top:1px solid var(--outline-variant);' : ''}">
             <span class="setting-row__icon">${icon(p.icon)}</span>
@@ -176,11 +192,57 @@ async function renderAppearance(root) {
             </label>
           </div>
         </div>
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">低内存模式</div>
+            <div class="setting-row__desc">使用较小的封面，关闭模糊和动效</div>
+          </div>
+          <div class="setting-row__control">
+            <label class="switch">
+              <input type="checkbox" id="swLowMemory" aria-label="低内存模式" ${s.lowMemoryMode === true ? 'checked' : ''}>
+              <span class="switch__track"><span class="switch__thumb"></span></span>
+            </label>
+          </div>
+        </div>
       </div>
 
       <!-- 播放器 -->
       <div class="settings-group">
         <div class="settings-group__head">播放器</div>
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">播放页布局</div>
+          </div>
+          <div class="setting-row__control">
+            <select class="select" id="npLayout" aria-label="播放页布局">
+              ${Object.entries(PLAYBACK_LAYOUTS).map(([value, label]) =>
+                `<option value="${value}" ${playbackLayout(s.playerStyle) === value ? 'selected' : ''}>${label}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">动态播放背景</div>
+            <div class="setting-row__desc">关闭流光背景的运动效果，保留静态色板。</div>
+          </div>
+          <div class="setting-row__control">
+            <label class="switch">
+              <input type="checkbox" id="npDynamicBackground" aria-label="动态播放背景" ${s.npDynamicBackground !== false ? 'checked' : ''}>
+              <span class="switch__track"><span class="switch__thumb"></span></span>
+            </label>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">OLED 纯黑背景</div>
+          </div>
+          <div class="setting-row__control">
+            <label class="switch">
+              <input type="checkbox" id="npOled" aria-label="OLED 纯黑背景" ${s.npOled ? 'checked' : ''}>
+              <span class="switch__track"><span class="switch__thumb"></span></span>
+            </label>
+          </div>
+        </div>
         <div class="setting-row">
           <div class="setting-row__text">
             <div class="setting-row__title">播放器样式</div>
@@ -206,6 +268,28 @@ async function renderAppearance(root) {
           </div>
         </div>
 
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">歌词排版</div>
+          </div>
+          <div class="setting-row__control lyric-preferences">
+            ${Object.entries(LYRIC_CHOICES).map(([name, [label, options]]) => `
+              <label>${label}
+                <select class="select" data-lyric-setting="${name}">
+                  ${Object.entries(options).map(([value, title]) =>
+                    `<option value="${value}" ${lyricChoice(s, name) === value ? 'selected' : ''}>${title}</option>`).join('')}
+                </select>
+              </label>`).join('')}
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-row__text"><div class="setting-row__title">歌词内容</div></div>
+          <div class="setting-row__control lyric-preferences">
+            ${Object.entries(LYRIC_VISIBILITY).map(([name, label]) =>
+              `<label><input type="checkbox" data-lyric-setting="${name}" ${s[name] !== false ? 'checked' : ''}> ${label}</label>`).join('')}
+          </div>
+        </div>
+        ${isWindowsDesktop() ? '' : `
         <div class="setting-row">
           <div class="setting-row__text">
             <div class="setting-row__title">桌面歌词</div>
@@ -253,6 +337,7 @@ async function renderAppearance(root) {
             </label>
           </div>
         </div>
+        `}
 
         <div class="setting-row">
           <div class="setting-row__text">
@@ -292,11 +377,19 @@ async function renderAppearance(root) {
   /* ---- 动效 ---- */
   root.querySelector('#swAnim')?.addEventListener('change', (e) => {
     store.setSettings({ animations: e.target.checked });
-    document.documentElement.classList.toggle('no-anim', !e.target.checked);
     toastSuccess(e.target.checked ? '已开启动效' : '已关闭动效');
   });
 
+  root.querySelector('#swLowMemory')?.addEventListener('change', (e) =>
+    store.setSettings({ lowMemoryMode: e.target.checked }));
+
   /* ---- 播放器样式 ---- */
+  root.querySelector('#npLayout')?.addEventListener('change', (e) =>
+    store.setSettings({ playerStyle: playbackLayout(e.target.value) }));
+  root.querySelector('#npDynamicBackground')?.addEventListener('change', (e) =>
+    store.setSettings({ npDynamicBackground: e.target.checked }));
+  root.querySelector('#npOled')?.addEventListener('change', (e) =>
+    store.setSettings({ npOled: e.target.checked }));
   root.querySelector('#npStyleSeg')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-np-style]');
     if (!btn) return;
@@ -317,6 +410,12 @@ async function renderAppearance(root) {
   });
 
   /* ---- 桌面歌词：颜色 / 透明度 / 可拖动 ---- */
+  root.querySelectorAll('[data-lyric-setting]').forEach((input) => {
+    input.addEventListener('change', () => {
+      const name = input.dataset.lyricSetting;
+      store.setSettings({ [name]: input.type === 'checkbox' ? input.checked : input.value });
+    });
+  });
   const dc = root.querySelector('#deskColor');
   dc?.addEventListener('input', (e) => {
     store.setSettings({ deskLyricsColor: e.target.value });
@@ -478,12 +577,34 @@ async function renderAudio(root) {
         <div class="settings-group__head">可播放性预检与显示</div>
         <div class="setting-row">
           <div class="setting-row__text">
-            <div class="setting-row__title">自动预检可播放性（搜索与歌单）</div>
-            <div class="setting-row__desc">搜索结果与打开歌单时自动在后台检测有效音频、剔除 30 秒试听片段；搜索页失败的歌曲会自动在同名其它平台版本与洛雪链路间换源，无需手动点击</div>
+            <div class="setting-row__title">自动预检</div>
+            <div class="setting-row__desc">智能模式在搜索时优先检查当前屏和下一屏。仅 Wi-Fi 模式需要系统确认网络类型。</div>
+          </div>
+          <div class="setting-row__control">
+            <select class="select" id="swPrecheck" aria-label="自动预检模式">
+              ${Object.entries({ off: '关闭', smart: '智能', wifi: '仅 Wi-Fi', all: '全部' }).map(([mode, label]) =>
+                `<option value="${mode}" ${precheckMode(s) === mode ? 'selected' : ''}>${label}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">预检省流量</div>
+            <div class="setting-row__desc">只在手动点击重检时发送探测请求。</div>
+          </div>
+          <div class="setting-row__control">
+            <label class="switch"><input type="checkbox" id="swPrecheckSaveData" aria-label="预检省流量" ${s.precheckSaveData ? 'checked' : ''}>
+              <span class="switch__track"><span class="switch__thumb"></span></span></label>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">长搜索列表连续滚动</div>
+            <div class="setting-row__desc">关闭后，长列表每页显示 50 条结果。</div>
           </div>
           <div class="setting-row__control">
             <label class="switch">
-              <input type="checkbox" id="swPrecheck" ${s.precheckEnabled !== false ? 'checked' : ''}>
+              <input type="checkbox" id="swVirtualSearch" aria-label="长搜索列表连续滚动" ${s.virtualSearchResults !== false ? 'checked' : ''}>
               <span class="switch__track"><span class="switch__thumb"></span></span>
             </label>
           </div>
@@ -590,9 +711,12 @@ async function renderAudio(root) {
     toastSuccess(e.target.checked ? '洛雪音源链路已启用' : '洛雪音源链路已停用');
   });
   root.querySelector('#swPrecheck')?.addEventListener('change', (e) => {
-    store.setSettings({ precheckEnabled: e.target.checked });
-    toastSuccess(e.target.checked ? '自动预检已开启（搜索和歌单会自动检测）' : '自动预检已关闭');
+    store.setSettings({ precheckMode: e.target.value, precheckEnabled: e.target.value !== 'off' });
   });
+  root.querySelector('#swPrecheckSaveData')?.addEventListener('change', (e) =>
+    store.setSettings({ precheckSaveData: e.target.checked }));
+  root.querySelector('#swVirtualSearch')?.addEventListener('change', (e) =>
+    store.setSettings({ virtualSearchResults: e.target.checked }));
   root.querySelector('#swSearchLx')?.addEventListener('change', (e) => {
     store.setSettings({ searchShowLx: e.target.checked });
     toastSuccess(e.target.checked ? '搜索结果将显示洛雪音源角标' : '已隐藏搜索结果的洛雪音源角标');
@@ -872,12 +996,68 @@ async function renderLx(root) {
    ========================================================================== */
 async function renderPlayback(root) {
   const s = store.settings;
+  const capabilities = playbackCapabilities(s);
 
   root.innerHTML = `
     <div class="view">
       ${subHead('播放', '播放行为与音量')}
       <div class="settings-group">
         <div class="settings-group__head">播放</div>
+        ${capabilities.nativeAudio ? `<div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">播放内核</div>
+            <div class="setting-row__desc">保留队列、播放位置和切换前的播放状态。</div>
+          </div>
+          <div class="setting-row__control">
+            <select id="audioEngine" aria-label="播放内核">
+              <option value="native" ${s.androidPlaybackEngine !== 'web' ? 'selected' : ''}>Media3</option>
+              <option value="web" ${s.androidPlaybackEngine === 'web' ? 'selected' : ''}>兼容内核</option>
+            </select>
+          </div>
+        </div>` : ''}
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">曲间衔接</div>
+            <div class="setting-row__desc">${capabilities.nativeQueue
+              ? 'Media3 可预装连续的已授权本地曲目。衔接效果取决于音频格式和文件本身。'
+              : '当前内核逐首加载。'}${capabilities.crossfade ? '' : ' 当前平台未提供交叉淡化。'}</div>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">播放倍速</div>
+          </div>
+          <div class="setting-row__control">
+            <select id="playbackRate" aria-label="播放倍速">
+              ${[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map((rate) =>
+                `<option value="${rate}" ${Number(s.playbackRate ?? 1) === rate ? 'selected' : ''}>${rate}×</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        ${capabilities.crossfade ? `<div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">曲间交叉淡化</div>
+            <div class="setting-row__desc">顺序播放时，下一首就绪后与当前曲目交叠淡化。</div>
+          </div>
+          <div class="setting-row__control">
+            <select class="select" id="crossfadeSeconds" aria-label="曲间交叉淡化">
+              <option value="0" ${s.crossfadeSeconds !== 3 ? 'selected' : ''}>关闭</option>
+              <option value="3" ${s.crossfadeSeconds === 3 ? 'selected' : ''}>3 秒</option>
+            </select>
+          </div>
+        </div>` : ''}
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">音量均衡</div>
+            <div class="setting-row__desc">曲目提供 ReplayGain 增益和峰值时调整音量。缺少数据时保持原音量。</div>
+          </div>
+          <div class="setting-row__control">
+            <label class="switch">
+              <input type="checkbox" id="swVolumeNormalization" aria-label="音量均衡" ${s.volumeNormalization === true ? 'checked' : ''}>
+              <span class="switch__track"><span class="switch__thumb"></span></span>
+            </label>
+          </div>
+        </div>
         <div class="setting-row">
           <div class="setting-row__text">
             <div class="setting-row__title">自动播放下一首</div>
@@ -917,9 +1097,37 @@ async function renderPlayback(root) {
 
   bindBack(root);
 
+  root.querySelector('#audioEngine')?.addEventListener('change', async (event) => {
+    const select = event.target;
+    select.disabled = true;
+    const handoff = { mode: select.value, entryId: player.activeEntryId,
+      positionMs: player.audio.currentTime * 1000, playing: player.playbackIntent === 'play' };
+    player.pause();
+    const previous = s.androidPlaybackEngine || 'native';
+    store.setSettings({ androidPlaybackEngine: select.value });
+    if ((await store.flush()).status === 'saved') {
+      if (handoff.entryId) saveEngineHandoff(handoff);
+      window.BMFMAndroid.cancelNativeAudio();
+      location.reload();
+    } else {
+      store.setSettings({ androidPlaybackEngine: previous });
+      select.value = previous;
+      select.disabled = false;
+      toastError('无法保存播放内核设置');
+    }
+  });
+
+  root.querySelector('#crossfadeSeconds')?.addEventListener('change', (event) => {
+    store.setSettings({ crossfadeSeconds: Number(event.target.value) });
+  });
+  root.querySelector('#swVolumeNormalization')?.addEventListener('change', (event) => {
+    store.setSettings({ volumeNormalization: event.target.checked });
+    player.restoreVolume();
+  });
   root.querySelector('#swAutoNext')?.addEventListener('change', (e) => {
     store.setSettings({ autoNext: e.target.checked });
   });
+  root.querySelector('#playbackRate')?.addEventListener('change', (e) => player.setPlaybackRate(e.target.value));
 
   root.querySelector('#swShuffle')?.addEventListener('change', (e) => {
     store.setSettings({ shuffle: e.target.checked });
@@ -930,9 +1138,7 @@ async function renderPlayback(root) {
   vol?.style.setProperty('--val', `${Math.round((s.volume ?? 0.8) * 100)}%`);
   vol?.addEventListener('input', (e) => {
     const v = Number(e.target.value) / 100;
-    store.setSettings({ volume: v, muted: v === 0 });
-    const audio = document.getElementById('audio');
-    if (audio) { audio.volume = v; audio.muted = v === 0; }
+    player.setVolume(v);
     const slider = document.getElementById('volume');
     if (slider) { slider.value = e.target.value; slider.style.setProperty('--val', `${e.target.value}%`); }
     e.target.style.setProperty('--val', `${e.target.value}%`);
@@ -945,17 +1151,65 @@ async function renderPlayback(root) {
    数据
    ========================================================================== */
 async function renderData(root) {
-  const s = store.settings;
-
+  const desktop = window.bmfmDesktop;
+  const coverCacheBridge = desktop || window.BMFMAndroid;
+  const hasDownloadTemp = typeof coverCacheBridge?.downloadTempUsage === 'function';
+  const hasCoverCache = typeof coverCacheBridge?.coverCacheUsage === 'function'
+    && typeof coverCacheBridge?.clearCoverCache === 'function';
   root.innerHTML = `
     <div class="view">
       ${subHead('数据', '备份、导入与清理')}
       <div class="settings-group">
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">在线歌词缓存</div>
+            <div class="setting-row__desc" id="lyricCacheUsage" role="status">正在统计…</div>
+          </div>
+          <button class="btn btn--outline btn--sm" id="clearLyricCache">清理</button>
+        </div>
+        ${hasCoverCache ? `
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">封面缓存</div>
+            <div class="setting-row__desc" id="coverCacheUsage" role="status">正在统计…</div>
+          </div>
+          <button class="btn btn--outline btn--sm" id="clearCoverCache">清理</button>
+        </div>` : ''}
+        ${hasDownloadTemp ? `
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">下载临时文件</div>
+            <div class="setting-row__desc" id="downloadTempUsage" role="status">正在统计…</div>
+          </div>
+          <button class="btn btn--outline btn--sm" id="clearDownloadTemp">清理</button>
+        </div>` : ''}
+      </div>
+      <div class="settings-group">
         <div class="settings-group__head">备份</div>
+        ${store.localBackups ? `
+        <div class="setting-row">
+          <div class="setting-row__text">
+            <div class="setting-row__title">本机备份</div>
+            <div class="setting-row__desc">查看每日备份和恢复保护快照，或立即创建备份。</div>
+          </div>
+          <div class="setting-row__control">
+            <button class="btn btn--outline btn--sm" id="btnLocalBackups">管理备份</button>
+          </div>
+        </div>` : ''}
+        ${store.libraryReadOnly ? '<div class="setting-row" role="alert">曲库当前为只读。请先导出数据，再检查存储空间或重启应用。</div>' : ''}
+        <div class="setting-row" id="migrationCopiesRow" hidden>
+          <div class="setting-row__text">
+            <div class="setting-row__title">升级前的数据副本</div>
+            <div class="setting-row__desc">比较升级前的旧副本与当前曲库，可单独导出。</div>
+          </div>
+          <div class="setting-row__control">
+            <button class="btn btn--outline btn--sm" id="btnRecoveryCopies">查看差异</button>
+          </div>
+        </div>
         <div class="setting-row">
           <div class="setting-row__text">
             <div class="setting-row__title">导出全部数据</div>
-            <div class="setting-row__desc">包含喜欢、歌单、设置与账号凭证（JSON）</div>
+            <div class="setting-row__desc">导出喜欢、歌单和设置的 JSON 副本，不包含账号凭据。</div>
           </div>
           <div class="setting-row__control">
             <button class="btn btn--outline btn--sm" id="btnExport">${icon('download')} 导出</button>
@@ -1005,6 +1259,15 @@ async function renderData(root) {
 
       <div class="settings-group">
         <div class="settings-group__head">配置文件</div>
+        <div class="setting-row" id="saveStatusRow" hidden>
+          <div class="setting-row__text">
+            <div class="setting-row__title">数据保存</div>
+            <div class="setting-row__desc" id="saveStatus" role="status"></div>
+          </div>
+          <div class="setting-row__control">
+            <button type="button" class="btn btn--outline btn--sm" id="retrySave">重试保存</button>
+          </div>
+        </div>
         <div class="setting-row setting-row--stack">
           <div class="setting-row__text">
             <div class="setting-row__title">当前配置文件位置</div>
@@ -1016,10 +1279,96 @@ async function renderData(root) {
 
   bindBack(root);
 
+  const statusRow = root.querySelector('#saveStatusRow');
+  const status = root.querySelector('#saveStatus');
+  const retry = root.querySelector('#retrySave');
+  const showSaveStatus = (result) => {
+    if (!statusRow || !status || !result) return;
+    statusRow.hidden = false;
+    status.textContent = result.status === 'saved' ? '已保存'
+      : result.status === 'degraded' ? '数据暂存在本机备用存储。可以重试或导出备份。'
+        : '保存未完成。数据仍在当前会话，可以重试或导出备份。';
+    retry.hidden = result.status === 'saved';
+  };
+  if (store.dirty) showSaveStatus(store.saveStatus);
+  const stopSaveStatus = store.on('save-status', showSaveStatus);
+  retry?.addEventListener('click', async () => {
+    retry.disabled = true;
+    await store.retrySave();
+    retry.disabled = false;
+  });
+
+  const cacheUsage = root.querySelector('#lyricCacheUsage');
+  const cacheButton = root.querySelector('#clearLyricCache');
+  const refreshCacheUsage = async () => {
+    try {
+      const bytes = await lyricCacheUsage();
+      const mib = (size) => (size / (1024 * 1024)).toFixed(2);
+      cacheUsage.textContent = bytes == null ? '当前仅使用内存缓存' : `${mib(bytes)} / ${mib(lyricCacheLimit)} MiB`;
+    } catch { cacheUsage.textContent = '无法读取缓存用量'; }
+  };
+  void refreshCacheUsage();
+  cacheButton.addEventListener('click', async () => {
+    cacheButton.disabled = true;
+    try { await clearLyricCache(); await refreshCacheUsage(); }
+    catch { cacheUsage.textContent = '清理失败，请重试'; }
+    finally { cacheButton.disabled = false; }
+  });
+  if (hasCoverCache) {
+    const usage = root.querySelector('#coverCacheUsage');
+    const clear = root.querySelector('#clearCoverCache');
+    const displayUsage = (result) => {
+      const mib = 1024 * 1024;
+      const { bytes, limit } = typeof result === 'number' ? { bytes: result, limit: 64 * mib } : result;
+      if (bytes < 0) throw new Error('Cover cache operation failed');
+      usage.textContent = `${(bytes / mib).toFixed(2)} / ${limit / mib} MiB`;
+    };
+    clear.disabled = true;
+    void Promise.resolve().then(() => coverCacheBridge.coverCacheUsage()).then(displayUsage)
+      .catch(() => { usage.textContent = '无法读取缓存用量'; })
+      .finally(() => { clear.disabled = false; });
+    clear.addEventListener('click', async () => {
+      clear.disabled = true;
+      try { displayUsage(await coverCacheBridge.clearCoverCache()); }
+      catch { usage.textContent = '清理失败，请重试'; }
+      finally { clear.disabled = false; }
+    });
+  }
+  if (hasDownloadTemp) {
+    const usage = root.querySelector('#downloadTempUsage');
+    const clear = root.querySelector('#clearDownloadTemp');
+    const displayUsage = (result) => {
+      const { bytes, limit } = typeof result === 'number'
+        ? { bytes: result, limit: coverCacheBridge.downloadTempLimit?.() }
+        : result;
+      if (bytes < 0) throw new Error('Download temporary file operation failed');
+      const mib = 1024 * 1024;
+      const available = (bytes / mib).toFixed(2);
+      usage.textContent = limit ? `可清理 ${available} MiB，单个文件上限 ${limit / mib} MiB` : `可清理 ${available} MiB`;
+    };
+    clear.disabled = true;
+    void Promise.resolve().then(() => coverCacheBridge.downloadTempUsage()).then(displayUsage)
+      .catch(() => { usage.textContent = '无法读取临时文件用量'; })
+      .finally(() => { clear.disabled = false; });
+    clear.addEventListener('click', async () => {
+      clear.disabled = true;
+      try { displayUsage(await coverCacheBridge.clearDownloadTemp()); }
+      catch { usage.textContent = '清理失败，请重试'; }
+      finally { clear.disabled = false; }
+    });
+  }
+  const migrationRow = root.querySelector('#migrationCopiesRow');
+  void store.recoveryCopies().then((copies) => {
+    if (!copies.length) return;
+    migrationRow.hidden = false;
+    migrationRow.querySelector('button').addEventListener('click', () => showMigrationCopies(copies));
+  }).catch((error) => console.warn('[settings] 无法读取旧曲库副本', error));
+  root.querySelector('#btnLocalBackups')?.addEventListener('click', () => showLocalBackups(root));
+
   root.querySelector('#btnExport')?.addEventListener('click', () => {
     try {
       const res = download(`BMFreeMusic-backup-${new Date().toISOString().slice(0, 10)}.json`,
-        JSON.stringify(store.exportData(), null, 2));
+        JSON.stringify(makeBackupDocument(store.exportData()), null, 2));
       toastSuccess(res?.path ? `备份已保存到 ${res.path}` : '备份已下载');
     } catch (e) {
       toastError(`导出失败：${e.message}`, { duration: 4500 });
@@ -1035,7 +1384,13 @@ async function renderData(root) {
       if (!f) return;
       let data;
       try {
-        data = JSON.parse(await f.text());
+        const raw = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(reader.error);
+          reader.readAsText(f);
+        });
+        data = JSON.parse(raw);
       } catch {
         toastError('导入失败：这不是有效的 JSON 文件');
         return;
@@ -1061,16 +1416,112 @@ async function renderData(root) {
       danger: true,
     });
     if (!ok) return;
-    store.resetAll();
-    location.reload();
+    const result = await store.resetAll();
+    if (result.status === 'saved') location.reload();
+  });
+  return stopSaveStatus;
+}
+
+async function showLocalBackups(root) {
+  const repository = store.localBackups;
+  if (!repository) return;
+  try {
+    const backups = await repository.listBackups();
+    const labels = { daily: '每日', restore: '恢复前', manual: '手动' };
+    const dialog = openDialog({
+      title: '本机备份',
+      bodyHTML: backups.length ? backups.map((backup, i) => `<div class="setting-row">
+        <div class="setting-row__text">
+          <div class="setting-row__title">${esc(labels[backup.kind] || '备份')} · ${esc(new Date(backup.createdAt).toLocaleString())}</div>
+          <div class="setting-row__desc">${esc(backup.version || '格式 1')} · ${Math.ceil(backup.size / 1024)} KB</div>
+        </div>
+        <button class="btn btn--text btn--sm" data-export-backup="${i}">导出</button>
+        <button class="btn btn--outline btn--sm" data-use-backup="${i}">恢复</button>
+      </div>`).join('') : '<p>还没有本机备份。</p>',
+      actions: [
+        { label: '关闭' },
+        { label: '立即备份', primary: true, onClick: async () => {
+          try {
+            if ((await store.flush()).status !== 'saved') throw new Error('当前数据尚未成功保存。');
+            await repository.createBackup('manual');
+            toastSuccess('备份已保存');
+            void showLocalBackups(root);
+          } catch (error) { toastError(error.message); return false; }
+        } },
+      ],
+    });
+    for (const [selector, action] of [
+      ['data-export-backup', (document, backup) => download(`BMFreeMusic-${backup.createdAt}.json`, JSON.stringify(document))],
+      ['data-use-backup', (document) => { dialog.close(); handleBackupData(document, '本机备份', 'full', root); }],
+    ]) {
+      dialog.el.querySelectorAll(`[${selector}]`).forEach((button) => {
+        button.addEventListener('click', async () => {
+          const backup = backups[Number(button.getAttribute(selector))];
+          try { action(await repository.readBackup(backup.id), backup); }
+          catch (error) { toastError(error.message); }
+        });
+      });
+    }
+  } catch (error) { toastError(error.message); }
+}
+
+function showMigrationCopies(copies) {
+  const labels = {
+    'shared-root': '共享存储', documents: '文档目录', 'app-external': '应用外部目录',
+    'app-private': '应用私有目录', preferences: '旧配置', webview: 'WebView 缓存',
+    'state.json': 'Windows 旧主库', 'state.last-good.json': 'Windows 旧恢复副本',
+  };
+  const current = store.state;
+  const lists = { playlists: '歌单', liked: '收藏', queue: '队列', recent: '历史' };
+  const bodyHTML = copies.map((copy, i) => {
+    const at = Number(copy.savedAt);
+    const state = copy.state;
+    const totals = Object.entries(lists).map(([key, label]) => {
+      const old = Array.isArray(state[key]) ? state[key].length : 0;
+      const difference = compareBackupList(state[key], current[key]);
+      const details = difference.reordered ? '，顺序不同'
+        : difference.added || difference.missing ? `，新增 ${difference.added}，缺少 ${difference.missing}` : '';
+      return `${label} ${old} → ${current[key]?.length || 0}${details}`;
+    }).join(' · ');
+    const selected = state.queueIndex >= 0 ? state.queueIndex + 1 : '无';
+    return `<div class="setting-row">
+      <div class="setting-row__text">
+        <div class="setting-row__title">${esc(labels[copy.id] || '旧副本')} · ${esc(at ? new Date(at).toLocaleString() : '时间未知')}</div>
+        <div class="setting-row__desc">${esc(totals)} · 原队列位置 ${esc(selected)}</div>
+      </div>
+      <button class="btn btn--outline btn--sm" data-copy-index="${i}">导出</button>
+    </div>`;
+  }).join('');
+  openDialog({
+    title: '升级前旧副本与当前曲库',
+    desc: '每项左侧是副本数量，右侧是当前数量。导出的保护副本已移除凭据。',
+    bodyHTML,
+    actions: [{ label: '关闭', primary: true }],
+    onMount(dialog) {
+      dialog.querySelectorAll('[data-copy-index]').forEach((button) => {
+        button.addEventListener('click', () => {
+          const copy = copies[Number(button.dataset.copyIndex)];
+          if (!copy) return;
+          try {
+            download(`BMFreeMusic-before-migration-${Number(button.dataset.copyIndex) + 1}.json`, JSON.stringify(copy.state));
+            toastSuccess('已导出保护副本');
+          } catch (error) { toastError(error.message); }
+        });
+      });
+    },
   });
 }
 
 /** 处理选中的备份文件：区分单歌单 / 无效格式 / 真备份，并在写入前列出变化 */
 function handleBackupData(data, baseName, mode, root) {
   let info;
+  const document = data;
   try {
+    data = readBackupDocument(data);
     info = store.inspectImport(data);
+    if (document !== data && !Object.prototype.hasOwnProperty.call(data, 'accounts')) {
+      info.fullState.accounts = structuredClone(store.state.accounts);
+    }
   } catch (e) {
     if (e.code === 'SINGLE_PLAYLIST') {
       openDialog({
@@ -1128,7 +1579,32 @@ function handleBackupData(data, baseName, mode, root) {
     ${row('喜欢曲目', cur.liked.length, (full.liked || []).length)}
     ${row('最近播放', cur.recent.length, (full.recent || []).length)}
     ${row('队列曲目', cur.queue.length, (full.queue || []).length)}
-    <p style="margin-top:8px;font-size:12px;color:var(--on-surface-muted)">以上数字已与实际恢复结果一致（按歌单 ID 去重、喜欢按曲目去重，队列索引已校验）${skipNotes.length ? `：${skipNotes.join('、')}` : ''}。设置、外观、账号凭证也会整体替换为备份文件中的值。</p>`;
+    <p style="margin-top:8px;font-size:12px;color:var(--on-surface-muted)">恢复后的数量已计入重复项与队列索引修正${skipNotes.length ? `：${skipNotes.join('、')}` : ''}。${document !== data ? '保留本机登录状态。' : '设置、外观和账号会按旧备份恢复。'}</p>`;
+
+  let committing = false;
+  const apply = async (merge) => {
+    if (committing) return false;
+    committing = true;
+    try {
+      const result = await store.commitImportPreview(info, { merge });
+      if (result.status === 'changed') {
+        toast('曲库刚有变化，请核对更新后的预览。');
+        setTimeout(() => handleBackupData(document, baseName, mode, root), 0);
+        return;
+      }
+      if (result.status !== 'saved') throw new Error('写入未完成，当前曲库仍保留。');
+      if (!merge) {
+        player.reset();
+        void player.restorePausedLocalQueue();
+      }
+      toastSuccess(merge ? `已合并 ${info.counts.playlistsAdded} 个歌单、${info.counts.likedAdded} 首收藏` : '已完整恢复备份');
+    } catch (error) {
+      toastError(error.message);
+      return false;
+    } finally {
+      committing = false;
+    }
+  };
 
   openDialog({
     title: mode === 'full' ? '确认完整恢复？' : '确认导入方式',
@@ -1138,28 +1614,12 @@ function handleBackupData(data, baseName, mode, root) {
       { label: '取消' },
       {
         label: '完整恢复（覆盖）',
-        onClick: () => {
-          try {
-            store.importData(data, { merge: false });
-            toastSuccess('已按备份完整恢复数据');
-            renderData(root);
-          } catch (err) {
-            toastError(`恢复失败：${err.message}`);
-          }
-        },
+        onClick: () => apply(false),
       },
       {
         label: '合并导入',
         primary: true,
-        onClick: () => {
-          try {
-            store.importData(data, { merge: true });
-            toastSuccess(`合并完成：新增歌单 ${info.counts.playlistsAdded} 个、喜欢 ${info.counts.likedAdded} 首`);
-            renderData(root);
-          } catch (err) {
-            toastError(`导入失败：${err.message}`);
-          }
-        },
+        onClick: () => apply(true),
       },
     ],
   });
@@ -1178,13 +1638,14 @@ async function renderAbout(root) {
           <div class="about-card" style="border:none;padding:0;width:100%">
             <img src="./assets/icon-192.png" alt="" style="border-radius:14px;box-shadow:var(--shadow-1)">
             <div style="flex:1;min-width:0">
-              <div style="font:var(--text-h3);margin-bottom:4px">BM Free Music <span style="color:var(--on-surface-muted);font-weight:400;font-size:13px">v2.3.0</span></div>
+              <div style="font:var(--text-h3);margin-bottom:4px">BM Free Music <span style="color:var(--on-surface-muted);font-weight:400;font-size:13px">v${CURRENT_NAME}</span></div>
               <p style="color:var(--on-surface-muted);font-size:13px;line-height:1.7">
                 多平台聚合音乐播放器 · Apple HIG 设计语言
               </p>
               <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                 <span class="source-tag" id="proxyStatus">正在检测本地代理…</span>
                 <button class="btn btn--text btn--sm" id="btnRecheckProxy">重新检测</button>
+                <button class="btn btn--outline btn--sm" id="btnCheckUpdate">检查更新</button>
               </div>
             </div>
           </div>
@@ -1227,4 +1688,10 @@ async function renderAbout(root) {
   };
   check();
   root.querySelector('#btnRecheckProxy')?.addEventListener('click', check);
+  root.querySelector('#btnCheckUpdate')?.addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try { await runUpdateCheck(); }
+    finally { button.disabled = false; }
+  });
 }

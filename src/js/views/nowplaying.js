@@ -13,11 +13,12 @@
  *   手动触摸/滚轮进入 manual 模式（阅读宽限 2.5s），期间只 paintActive 不 centerLine，提供「回到当前句」按钮；
  *   点跳转 / seek / 切歌 / 关闭页面会清理 manual timer 与滚动 rAF。
  * - 行中心缓存（首次/尺寸变化/翻译变化后批量读 getBoundingClientRect 计算），滚动停止用二分查找最近行，
- *   只切换前后两个 .is-jumpable。
+ *   时间提示只显示在一行，停止操作三秒后隐藏。
  */
 
-import { player } from '../core/player.js';
+import { player, playbackSession } from '../core/player.js';
 import { store } from '../core/store.js';
+import { isWindowsDesktop } from '../platform/detect.js';
 import { coverOf } from '../ui/components.js';
 import { esc, fmtTime } from '../core/util.js';
 import { icon } from '../ui/icons.js';
@@ -25,6 +26,10 @@ import { showArtistBio } from '../ui/artistbio.js';
 import { openMenu } from '../ui/components.js';
 import { deskLyrics } from '../ui/desklyrics.js';
 import { toast } from '../ui/toast.js';
+import { importLocalLyric, openLyricCalibration } from '../ui/lyric-tools.js';
+import { openShareCard } from '../ui/share-card.js';
+import { lyricChoice } from '../core/lyrics/appearance.js';
+import { PLAYBACK_LAYOUTS, playbackLayout, applyCoverPalette, coverPalette } from '../ui/player-appearance.js';
 import {
   bindSeekSlider, onProgressFrame, setProgressFill, isReducedMotion, isSeekDragging,
 } from '../core/progressloop.js';
@@ -85,19 +90,20 @@ export function openNowPlaying() {
   el.innerHTML = `
     <div class="nowplaying__bg" id="npBgA"></div>
     <div class="nowplaying__bg" id="npBgB"></div>
+    <div class="np-flow" aria-hidden="true"></div>
     <div class="nowplaying__inner">
       <div class="nowplaying__bar">
         <button class="icon-btn" id="npClose" title="收起">${icon('collapse')}</button>
         <span class="nowplaying__label" id="npLabel">正在播放</span>
         <div style="display:flex;gap:4px">
-          <button class="icon-btn" id="npQueue" title="播放队列">${icon('queue')}</button>
+          <button class="icon-btn" id="npLyricsMode" title="展开完整歌词" aria-label="展开完整歌词" aria-pressed="false">${icon('lyrics')}</button>
           <button class="icon-btn" id="npMore" title="更多">${icon('more')}</button>
         </div>
       </div>
       <div class="nowplaying__body">
-        <div class="np-art" id="npArt">
-          <img class="np-cover-img np-cover-main" id="npCover" src="" alt="">
-          <img class="np-cover-img np-cover-next" id="npCoverNext" src="" alt="" aria-hidden="true">
+        <div class="np-art" id="npArt" role="button" tabindex="0" aria-label="切换歌词">
+          <img class="np-cover-img np-cover-main" id="npCover" src="" alt="" draggable="false">
+          <img class="np-cover-img np-cover-next" id="npCoverNext" src="" alt="" aria-hidden="true" draggable="false">
         </div>
         <div class="np-info">
           <h1 class="np-title" id="npTitle">未在播放</h1>
@@ -112,7 +118,7 @@ export function openNowPlaying() {
       <div class="np-bottom">
         <div class="np-progress">
           <span class="progress__time" id="npCur">0:00</span>
-          <input class="slider" type="range" id="npSeek" min="0" max="1000" value="0">
+          <input class="slider" type="range" id="npSeek" aria-label="播放进度" min="0" max="1000" value="0">
           <span class="progress__time" id="npDur">0:00</span>
         </div>
         <div class="np-transport">
@@ -144,7 +150,8 @@ export function openNowPlaying() {
     triEls: [],
     triToken: 0,
     lastIdx: -2,
-    lastCentered: -1,
+    lyricHint: null,
+    lyricHintTimer: 0,
     lineEls: [],
     lineCenters: [],
     scrollAnim: 0,
@@ -153,6 +160,7 @@ export function openNowPlaying() {
     coverToken: 0,
     bgFrontB: false,
     shownCover: '',
+    paletteCover: '',
     lastCurSec: -1,
     lastDurSec: -1,
     artAnim: null,
@@ -347,8 +355,54 @@ export function closeNowPlaying() {
 
 function onKey(e) {
   if (e.key !== 'Escape') return;
+  if (document.querySelector('.np-calibration-scrim:not(.is-closing)')) return;
   if (activeSession?.expanded) toggleLyrics();
   else closeNowPlaying();
+}
+
+function bindCoverGestures(s, on) {
+  const art = s.q('#npArt');
+  let gesture = null;
+  let ignoreClickUntil = 0;
+  on(art, 'pointerdown', (event) => {
+    if (!event.isPrimary || event.pointerType === 'mouse' || isSeekDragging()) return;
+    if (event.clientX < 24 || event.clientX > window.innerWidth - 24) return;
+    gesture = { id: event.pointerId, x: event.clientX, y: event.clientY, axis: null };
+    art.setPointerCapture?.(event.pointerId);
+  });
+  on(art, 'pointermove', (event) => {
+    if (!gesture || gesture.id !== event.pointerId || gesture.axis) return;
+    const x = Math.abs(event.clientX - gesture.x);
+    const y = Math.abs(event.clientY - gesture.y);
+    if (x >= 14 && x > y * 1.25) gesture.axis = 'x';
+    if (y >= 14 && y > x * 1.25) gesture.axis = 'y';
+  });
+  on(art, 'pointerup', (event) => {
+    if (!gesture || gesture.id !== event.pointerId) return;
+    const { x, y, axis } = gesture;
+    gesture = null;
+    const dx = event.clientX - x;
+    const dy = event.clientY - y;
+    if (Math.max(Math.abs(dx), Math.abs(dy)) >= 14) ignoreClickUntil = Date.now() + 350;
+    if (isSeekDragging()) return;
+    if (axis === 'x' && Math.abs(dx) >= 54) {
+      if (dx < 0) void playbackSession.next();
+      else void playbackSession.previous();
+    } else if (axis === 'y' && dy >= 64) {
+      closeNowPlaying();
+    }
+  });
+  on(art, 'pointercancel', () => { gesture = null; });
+  on(art, 'lostpointercapture', () => { gesture = null; });
+  on(art, 'click', () => {
+    if (Date.now() >= ignoreClickUntil) toggleLyrics();
+  });
+  on(art, 'keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    event.stopPropagation();
+    toggleLyrics();
+  });
 }
 
 function onSeek() {
@@ -379,10 +433,10 @@ function bind(s) {
 
   on(s.q('#npClose'), 'click', () => closeNowPlaying());
   on(s.q('#npMore'), 'click', (e) => { e.stopPropagation(); openMoreMenu(s, s.q('#npMore')); });
-  on(s.q('#npQueue'), 'click', () => { document.getElementById('btnQueue')?.click(); });
-  on(s.q('#npPlay'), 'click', () => player.toggle());
-  on(s.q('#npPrev'), 'click', () => player.prev());
-  on(s.q('#npNext'), 'click', () => player.next(true));
+  on(s.q('#npLyricsMode'), 'click', toggleLyrics);
+  on(s.q('#npPlay'), 'click', () => { void playbackSession.send('toggle'); });
+  on(s.q('#npPrev'), 'click', () => { void playbackSession.previous(); });
+  on(s.q('#npNext'), 'click', () => { void playbackSession.next(); });
   on(s.q('#npShuffle'), 'click', () => {
     const sh = player.toggleShuffle();
     s.q('#npShuffle')?.classList.toggle('is-on', sh);
@@ -402,6 +456,12 @@ function bind(s) {
   });
 
   const box = s.q('#npLyrics');
+  const previewLine = (event) => {
+    if (s.expanded) showLyricHint(s, event.target.closest('.np-lyric-line[data-i]'));
+  };
+  on(box, 'pointermove', (event) => {
+    if (event.pointerType === 'mouse') previewLine(event);
+  });
   on(box, 'click', (e) => {
     const jump = e.target.closest('.np-lyric-jump');
     if (jump) {
@@ -414,7 +474,7 @@ function bind(s) {
         stopManualTimer(s);
         hideBackToLine(s);
         cancelScrollAnim(s);
-        player.seek(lines[i].t);
+        player.seek((lines[i].startMs ?? lines[i].t) + player.lyricOffsetMs);
         s.lastIdx = i;
         paintActive(s, i);
         centerLine(s, i, { smooth: !animOff(), dur: 220 });
@@ -435,14 +495,17 @@ function bind(s) {
   on(box, 'touchstart', enterManual, { passive: true });
   on(box, 'pointerdown', (e) => {
     // 点跳转按钮交给 click 处理 jump；其余按下都先让出滚动控制
+    previewLine(e);
     if (!e.target.closest('.np-lyric-jump')) enterManual();
   });
   on(box, 'scroll', () => onLyricScroll(s), { passive: true });
 
-  on(s.q('#npArt'), 'click', () => { if (s.expanded) toggleLyrics(); });
+  bindCoverGestures(s, on);
+  on(s.q('#npCover'), 'load', () => syncPalette(s));
 
   on(document, 'visibilitychange', () => {
     if (document.hidden || document.visibilityState === 'hidden') {
+      clearLyricHint(s);
       cancelScrollAnim(s);
       stopManualTimer(s);
       for (const id of s.rafs) s.cancelFrame(id);
@@ -474,6 +537,7 @@ function bind(s) {
 
   // 共享进度插值循环（关闭时 off 立即取消订阅）
   s.offs.push(onProgressFrame((p) => {
+    paintLyricWords(s);
     if (!s.closed) renderProgress(s, p);
   }));
 
@@ -501,9 +565,14 @@ function bind(s) {
   s.offs.push(player.on('state', (st) => { syncState(s, st); if (!s.closed) onProgressFrameTick(s, true); }));
   s.offs.push(player.on('time', () => onTime(s)));
   s.offs.push(player.on('lyric', (lyr) => { if (!s.closed) { renderLyric(s, lyr); } }));
+  s.offs.push(player.on('lyric-offset', () => {
+    onTime(s);
+    paintLyricWords(s);
+  }));
   s.offs.push(player.on('volume', () => syncVolume(s)));
   s.offs.push(player.on('seek', onSeek));
   s.offs.push(player.on('buffering', () => onProgressFrameTick(s, true)));
+  s.offs.push(store.on('settings', () => applyNpStyle(s)));
 
   try {
     if (typeof ResizeObserver === 'function' && box) {
@@ -560,6 +629,7 @@ function onTime(s) {
   if (!lines.length) return;
 
   const idx = player.currentLyricIndex();
+  paintLyricWords(s, idx);
   if (!s.expanded) {
     if (idx !== s.lastIdx) {
       s.lastIdx = idx;
@@ -588,17 +658,33 @@ function onTime(s) {
 function toggleLyrics() {
   const s = activeSession;
   if (!s || s.closed) return;
-  const lines = player.lyric?.lines || [];
-  if (!lines.length) {
-    toastMini(s.q('#npLabel'), '这首歌暂无歌词');
+  if (store.settings.npCoverOnly) {
+    store.setSettings({ npCoverOnly: false });
     return;
   }
+  const lines = player.lyric?.lines || [];
+  if (!lines.length) {
+    if (!s.expanded) {
+      toastMini(s.q('#npLabel'), '这首歌暂无歌词');
+      return;
+    }
+  }
 
+  setLyricsExpanded(s, !s.expanded);
+}
+
+function setLyricsExpanded(s, expanded, animate = true) {
+  if (s.expanded === expanded) return;
   const artEl = s.q('#npArt');
-  const oldRect = !animOff() ? rectOf(artEl) : null;
+  const oldRect = animate && !animOff() ? rectOf(artEl) : null;
 
-  s.expanded = !s.expanded;
+  s.expanded = expanded;
   s.el.classList.toggle('is-lyrics-open', s.expanded);
+  const title = s.expanded ? '收起完整歌词' : '展开完整歌词';
+  const lyricsButton = s.q('#npLyricsMode');
+  lyricsButton.setAttribute('aria-pressed', String(s.expanded));
+  lyricsButton.setAttribute('aria-label', title);
+  lyricsButton.title = title;
   const box = s.q('#npLyrics');
   box?.classList.toggle('is-window', !s.expanded);
   if (!s.expanded) {
@@ -645,11 +731,48 @@ function toggleLyrics() {
 }
 
 function lyricLineHTML(l, { withTrans = true, extra = '' } = {}) {
-  const trans = (withTrans && l?.trans) ? `<span class="np-lyric-trans">${esc(l.trans)}</span>` : '';
-  return `<span class="np-lyric-text">${esc(l?.text || '')}</span>${trans}` + extra;
+  const settings = store.settings;
+  const translation = withTrans && settings.npLyricTranslation !== false && (l?.translation || l?.trans);
+  const roman = withTrans && settings.npLyricRomanization !== false && l?.romanization;
+  const trans = translation ? `<span class="np-lyric-trans">${esc(translation)}</span>` : '';
+  const romanization = roman ? `<span class="np-lyric-trans">${esc(roman)}</span>` : '';
+  const text = l?.words?.length
+    ? l.words.map((word) => `<span class="np-lyric-word">${esc(word.text)}</span>`).join('')
+    : esc(l?.text || '');
+  const original = settings.npLyricOriginal !== false || (!translation && !roman)
+    ? `<span class="np-lyric-text">${text}</span>` : '';
+  return original + trans + romanization + extra;
+}
+
+function paintLyricWords(s, index = player.currentLyricIndex()) {
+  if (s.closed || s.el.classList.contains('is-cover-only')) return;
+  const line = player.lyric?.lines?.[index];
+  const node = s.expanded ? s.lineEls[index]
+    : s.triEls.find((element) => Number(element.dataset.i) === index);
+  const text = node?.querySelector('.np-lyric-text');
+  const current = s.wordPaint;
+  if (current?.node !== text || current?.line !== line) {
+    current?.node?.classList.remove('is-word-timed');
+    s.wordPaint = null;
+    if (!text || !line?.words?.length) return;
+    const words = [...text.querySelectorAll('.np-lyric-word')];
+    if (words.length !== line.words.length) return;
+    text.classList.add('is-word-timed');
+    s.wordPaint = { node: text, line, words };
+  }
+  const paint = s.wordPaint;
+  if (!paint) return;
+  const time = player.lyricTimeMs;
+  paint.words.forEach((word, i) => {
+    const { startMs, endMs } = line.words[i];
+    const highlighted = time >= startMs && (endMs === null || time >= endMs);
+    word.classList.toggle('is-word-sung', highlighted);
+    word.classList.toggle('is-word-current', !highlighted && time >= startMs);
+  });
 }
 
 function renderLyric(s, lyr) {
+  clearLyricHint(s);
   if (s.closed) return;
   const box = s.q('#npLyrics');
   if (!box) return;
@@ -690,7 +813,6 @@ function renderLyric(s, lyr) {
   s.lineEls = Array.from(box.querySelectorAll('.np-lyric-line'));
   s.lineCenters = [];
   s.lastIdx = -2;
-  s.lastCentered = -1;
   box.style.setProperty('--np-lyric-pad', `${Math.max(0, Math.round(box.clientHeight / 2 - 22))}px`);
   const idx = player.currentLyricIndex();
   s.lastIdx = idx;
@@ -726,9 +848,10 @@ function fillTriSlots(s, base) {
 }
 
 function paintTriActive(s) {
-  // 槽位 1 始终对应当前句
+  const active = player.currentLyricIndex();
   for (let k = 0; k < s.triEls.length; k++) {
-    s.triEls[k]?.classList.toggle('is-active', k === 1);
+    const line = s.triEls[k];
+    line?.classList.toggle('is-active', active >= 0 && k === 1 && Number(line.dataset.i) === active);
   }
 }
 
@@ -884,7 +1007,7 @@ function onLyricScroll(s) {
     if (s.closed || !s.expanded) return;
     // 手动浏览惯性期间持续续期 manual，避免惯性刚停就自动抢回
     if (s.follow === 'manual') scheduleManualExpiry(s);
-    if (s.autoScrolling) return;
+    if (s.autoScrolling || s.follow !== 'manual') return;
     detectCenter(s);
   }, 140);
 }
@@ -905,16 +1028,23 @@ function detectCenter(s) {
   let best = lo;
   if (best > 0 && Math.abs(arr[best - 1] - center) < Math.abs(arr[best] - center)) best = best - 1;
 
-  // 只改前后两个 .is-jumpable
-  if (s.lastCentered !== best) {
-    const prev = s.lastCentered;
-    if (prev >= 0 && s.lineEls[prev]) s.lineEls[prev].classList.remove('is-jumpable');
-    if (s.lineEls[best]) s.lineEls[best].classList.add('is-jumpable');
-    // 同时保留当前句的 jumpable（原有行为里 current 行右侧也能看到跳转钮）
-    if (s.lastIdx >= 0 && s.lineEls[s.lastIdx] && s.lastIdx !== best) s.lineEls[s.lastIdx].classList.add('is-jumpable');
-    if (prev >= 0 && prev !== s.lastIdx && s.lineEls[prev]) s.lineEls[prev].classList.remove('is-jumpable');
-    s.lastCentered = best;
-  }
+  showLyricHint(s, s.lineEls[best]);
+}
+
+function clearLyricHint(s) {
+  clearTimeout(s.lyricHintTimer);
+  s.timers.delete(s.lyricHintTimer);
+  s.lyricHintTimer = 0;
+  s.lyricHint?.classList.remove('is-jumpable');
+  s.lyricHint = null;
+}
+
+function showLyricHint(s, line) {
+  if (!line || s.closed) return;
+  clearLyricHint(s);
+  s.lyricHint = line;
+  line.classList.add('is-jumpable');
+  s.lyricHintTimer = s.timer(() => clearLyricHint(s), 3000);
 }
 
 /* ------------------------- 手动阅读跟随状态机 ------------------------- */
@@ -980,7 +1110,11 @@ function decodeImage(src) {
 
 function syncTrack(s, track, { immediate = false } = {}) {
   if (s.closed || !track) return;
-  const cover = coverOf(track);
+  const cover = coverOf(track, 480);
+  if (s.paletteCover !== (track.cover ? cover : '')) {
+    s.paletteCover = track.cover ? cover : '';
+    applyCoverPalette(s.el, null);
+  }
   s.q('#npTitle').textContent = track.name || '';
   const artistEl = s.q('#npArtist');
   if (artistEl) {
@@ -1016,6 +1150,7 @@ function syncTrack(s, track, { immediate = false } = {}) {
     if (main) { main.src = cover; main.classList.remove('is-dim', 'np-cover-noanim'); }
     if (next) { next.src = cover; next.classList.remove('is-showing', 'np-cover-noanim'); }
     commitBg();
+    syncPalette(s);
     return;
   }
 
@@ -1040,8 +1175,16 @@ function syncTrack(s, track, { immediate = false } = {}) {
       main.classList.remove('np-cover-noanim');
       next.classList.remove('np-cover-noanim');
       commitBg();
+      syncPalette(s);
     }, 195);
   });
+}
+
+function syncPalette(s) {
+  const image = s.q('#npCover');
+  if (!s.closed && s.paletteCover && image?.getAttribute('src') === s.paletteCover && image.complete) {
+    applyCoverPalette(s.el, coverPalette(image));
+  }
 }
 
 function syncState(s, state) {
@@ -1051,7 +1194,45 @@ function syncState(s, state) {
   if (path) path.setAttribute('d', state === 'playing'
     ? 'M6 19h4V5H6v14zm8-14v14h4V5h-4z'
     : 'M8 5v14l11-7z');
+  const wasPlaying = s.el.classList.contains('is-playing');
   s.el.classList.toggle('is-playing', state === 'playing');
+  if (wasPlaying && state === 'paused') coastArtwork(s);
+}
+
+const ARTWORK_ANIMATIONS = {
+  flow: 'np-color-drift',
+  vinyl: 'np-record-spin',
+  cassette: 'np-tape-roll',
+};
+
+function coastArtwork(s) {
+  const layout = s.el.dataset.npLayout;
+  const name = ARTWORK_ANIMATIONS[layout];
+  if (!name || !s.el.getAnimations || artworkMotionDisabled(s, layout)) return;
+  const animation = s.el.getAnimations({ subtree: true })
+    .find((candidate) => candidate.animationName === name);
+  if (typeof animation?.currentTime !== 'number') return;
+
+  const coast = s.artworkCoast = {};
+  const initialTime = animation.currentTime;
+  const startedAt = performance.now();
+  const duration = 320;
+  const advance = () => {
+    if (s.artworkCoast !== coast || animation.playState !== 'paused' || s.el.classList.contains('is-playing') ||
+        s.el.dataset.npLayout !== layout || artworkMotionDisabled(s, layout)) return;
+    const progress = Math.min(1, (performance.now() - startedAt) / duration);
+    // Integrate a speed that falls linearly from normal playback to zero.
+    animation.currentTime = initialTime + duration * progress * (1 - progress / 2);
+    if (progress < 1) s.raf(advance);
+  };
+  s.raf(advance);
+}
+
+function artworkMotionDisabled(s, layout) {
+  return document.hidden || document.documentElement.classList.contains('no-anim') ||
+    store.settings.animations === false || isLowEnd() ||
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ||
+    (layout === 'flow' && (store.settings.npDynamicBackground === false || store.settings.npOled === true));
 }
 
 function syncVolume(s) {
@@ -1081,10 +1262,25 @@ function openMoreMenu(s, anchor) {
   const style = st.npStyle || 'blur';
 
   openMenu(anchor, [
+    { icon: 'image', label: '制作文字分享卡片', onClick: openShareCard },
+    {
+      icon: 'lyrics',
+      label: st.npCoverOnly ? '显示歌词' : '纯音乐封面模式',
+      onClick: () => store.setSettings({ npCoverOnly: !st.npCoverOnly }),
+    },
     {
       icon: 'palette',
-      label: `播放器样式：${style === 'blur' ? '模糊' : style === 'gradient' ? '渐变' : '纯色'}`,
+      label: `经典背景：${style === 'blur' ? '模糊' : style === 'gradient' ? '渐变' : '纯色'}`,
       onClick: () => setNpStyle(style === 'blur' ? 'gradient' : style === 'gradient' ? 'plain' : 'blur'),
+    },
+    {
+      icon: 'music',
+      label: `播放页布局 · ${PLAYBACK_LAYOUTS[playbackLayout(st.playerStyle)]}`,
+      onClick: () => openMenu(anchor, Object.entries(PLAYBACK_LAYOUTS).map(([layout, label]) => ({
+        icon: layout === playbackLayout(st.playerStyle) ? 'check' : 'music',
+        label,
+        onClick: () => store.setSettings({ playerStyle: layout }),
+      })), { align: 'end' }),
     },
     {
       icon: 'font',
@@ -1092,11 +1288,23 @@ function openMoreMenu(s, anchor) {
       onClick: () => setNpFontSize((Number(st.npFontSize) || 16) >= 28 ? 12 : (Number(st.npFontSize) || 16) + 2),
     },
     { separator: true },
-    {
+    ...(player.current ? [
+      ...(player.lyric.lines.length && player.lyric.from ? [
+        { icon: 'sync', label: '校准歌词', onClick: openLyricCalibration },
+      ] : []),
+      { icon: 'upload', label: '导入本地歌词', onClick: importLocalLyric },
+      ...(player.lyric.from === 'local-file' ? [
+        { icon: 'upload', label: '导入本曲译文', onClick: () => importLocalLyric('translation') },
+        { icon: 'upload', label: '导入本曲罗马音', onClick: () => importLocalLyric('romanization') },
+        { icon: 'lyrics', label: '移除本地歌词', onClick: () => player.removeImportedLyrics() },
+      ] : []),
+      { separator: true },
+    ] : []),
+    ...(!isWindowsDesktop() ? [{
       icon: 'lyrics',
       label: st.deskLyrics ? '关闭桌面歌词' : '开启桌面歌词',
       onClick: () => toggleDeskLyrics(),
-    },
+    }] : []),
     {
       icon: 'settings',
       label: '打开外观设置',
@@ -1107,25 +1315,55 @@ function openMoreMenu(s, anchor) {
 
 function setNpStyle(style) {
   store.setSettings({ npStyle: style });
-  applyNpStyle(activeSession);
   toast(`播放器样式：${style === 'blur' ? '模糊' : style === 'gradient' ? '渐变' : '纯色'}`);
 }
 
 function setNpFontSize(size) {
   const v = Math.min(28, Math.max(12, size));
   store.setSettings({ npFontSize: v });
-  applyNpStyle(activeSession);
   toast(`歌词字号：${v} px`);
 }
 
 function applyNpStyle(s) {
   if (!s || s.closed) return;
   const st = store.settings;
+  const layout = playbackLayout(st.playerStyle);
+  const fontSize = Number(st.npFontSize) || 16;
+  const previousLayout = s.el.dataset.npLayout;
+  const coverOnly = st.npCoverOnly === true;
+  const coverModeChanged = s.el.classList.contains('is-cover-only') !== coverOnly;
+  s.el.classList.toggle('is-cover-only', coverOnly);
+  const box = s.q('#npLyrics');
+  box.dataset.font = lyricChoice(st, 'npLyricFont');
+  box.dataset.weight = lyricChoice(st, 'npLyricWeight');
+  box.dataset.spacing = lyricChoice(st, 'npLyricSpacing');
+  box.dataset.align = lyricChoice(st, 'npLyricAlign');
+  box.dataset.background = lyricChoice(st, 'npLyricBackground');
+  const appearance = JSON.stringify([fontSize, box.dataset.font, box.dataset.weight, box.dataset.spacing,
+    box.dataset.align, st.npLyricOriginal, st.npLyricTranslation, st.npLyricRomanization]);
+  const appearanceChanged = s.lyricAppearance !== appearance;
+  s.lyricAppearance = appearance;
+  s.el.dataset.npLayout = layout;
+  s.q('#npArt').tabIndex = layout === 'car' ? -1 : 0;
+  if (layout === 'car' && previousLayout !== layout && s.expanded) setLyricsExpanded(s, false, false);
+  s.el.classList.toggle('is-oled', st.npOled === true);
+  s.el.classList.toggle('is-static-background', layout === 'car' || st.npDynamicBackground === false);
   s.el.setAttribute('data-np-style', st.npStyle || 'blur');
-  s.el.style.setProperty('--np-font-size', `${Number(st.npFontSize) || 16}px`);
-  if (s.expanded) {
+  s.el.style.setProperty('--np-font-size', `${fontSize}px`);
+  if (coverModeChanged || (previousLayout !== layout && (previousLayout === 'lyrics' || layout === 'lyrics'))) {
+    setLyricsExpanded(s, !coverOnly && layout === 'lyrics', false);
+  } else if (appearanceChanged) {
     renderLyric(s, player.lyric);
     cacheLineCenters(s);
+  }
+  if (coverOnly) {
+    const button = s.q('#npLyricsMode');
+    button.title = '显示歌词';
+    button.setAttribute('aria-label', button.title);
+  } else if (coverModeChanged) {
+    const button = s.q('#npLyricsMode');
+    button.title = s.expanded ? '收起完整歌词' : '展开完整歌词';
+    button.setAttribute('aria-label', button.title);
   }
 }
 

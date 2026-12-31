@@ -21,7 +21,7 @@ const CHARTS = [
   { id: '2884035', name: '原创榜', desc: '独立音乐人' },
 ];
 
-export async function render(root) {
+export function render(root) {
   const s = store.state;
   const hour = new Date().getHours();
   const greeting = hour < 5 ? '夜深了' : hour < 11 ? '早上好' : hour < 14 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
@@ -43,14 +43,6 @@ export async function render(root) {
           </a>
         </div>
         <img class="hero__deco" src="./assets/icon-512.png" alt="">
-      </section>
-
-      <section class="sponsor-entry" style="display:none">
-        <div class="sponsor-entry__icon">${icon('heart_filled', 'icon-sm')}</div>
-        <div class="sponsor-entry__text">
-          <div class="sponsor-entry__title">用得顺手，就打赏一下</div>
-        </div>
-        <a class="btn btn--tonal" href="#/sponsor" data-link>${icon('heart', 'icon-sm')} 赞助支持</a>
       </section>
 
       <section class="section" id="secRecent">
@@ -76,20 +68,6 @@ export async function render(root) {
       </section>
 
     </div>`;
-
-  // ---------- 赞助入口：只在启动后前 5 秒显示，其余时间一律隐藏（同步执行，不等榜单网络请求） ----------
-  const sponsorEl = root.querySelector('.sponsor-entry');
-  let sponsorTimer = null;
-  if (sponsorEl) {
-    const bootAt = Number(window.__bmfmBootAt) || 0;
-    const remain = bootAt ? 5000 - (Date.now() - bootAt) : 0;
-    if (remain > 0) {
-      sponsorEl.style.display = '';
-      sponsorTimer = setTimeout(() => {
-        sponsorEl.style.display = 'none';
-      }, remain);
-    }
-  }
 
   // ---------- 继续播放 ----------
   const recent = (s.recent || []).slice(0, 5);
@@ -140,11 +118,30 @@ export async function render(root) {
     }
   });
 
-  // ---------- 榜单 ----------
   const chartGrid = root.querySelector('#chartGrid');
+  const pickGrid = root.querySelector('#pickGrid');
+  let disposed = false;
+  const controller = new AbortController();
+  const load = () => {
+    if (!disposed && chartGrid.isConnected) {
+      void loadSuggestions(root, chartGrid, pickGrid, controller.signal)
+        .catch((error) => { if (!controller.signal.aborted) console.warn('[discover] 无法加载推荐', error); });
+    }
+  };
+  const frame = requestAnimationFrame(() => requestAnimationFrame(load));
+  return () => {
+    disposed = true;
+    cancelAnimationFrame(frame);
+    controller.abort();
+    delete root._picks;
+  };
+}
+
+async function loadSuggestions(root, chartGrid, pickGrid, signal) {
   const charts = await Promise.allSettled(
     CHARTS.map((c) => getPlaylist('netease', c.id).then((pl) => ({ ...c, pl }))),
   );
+  if (signal.aborted || !chartGrid.isConnected) return;
 
   const chartCards = [];
   charts.forEach((r) => {
@@ -153,7 +150,7 @@ export async function render(root) {
     chartCards.push(`
       <a class="tile" href="#/playlist/netease/${esc(pl.id)}" data-link>
         <div class="tile__art">
-          <img loading="lazy" src="${esc(pl.cover ? imgUrl(pl.cover) : placeholderCover())}" alt="">
+          <img loading="lazy" src="${esc(pl.cover ? imgUrl(pl.cover, '', 240) : placeholderCover())}" alt="">
           <button class="tile__play" data-act="play-pl" data-source="netease" data-id="${esc(pl.id)}" title="播放榜单">
             ${icon('play', 'icon-sm')}
           </button>
@@ -170,7 +167,6 @@ export async function render(root) {
     : emptyState({ iconName: 'wifi_off', title: '榜单加载失败', desc: '请检查网络连接，或确认本地服务正在运行（node server/index.js）' });
 
   // ---------- 为你挑选 ----------
-  const pickGrid = root.querySelector('#pickGrid');
   const liked = store.state.liked || [];
   const history = store.state.recent || [];
   const seeds = [...liked.slice(0, 3), ...history.slice(0, 3)];
@@ -185,7 +181,8 @@ export async function render(root) {
     const keyword = seeds[Math.floor(Math.random() * seeds.length)];
     pickGrid.innerHTML = skeletonTiles(3);
     try {
-      const hits = await searchAll(`${keyword.artist}`, { limit: 6 });
+      const hits = await searchAll(`${keyword.artist}`, { limit: 6, signal });
+      if (signal.aborted || !pickGrid.isConnected) return;
       const seen = new Set(seeds.map((t) => t.key));
       const picks = hits.filter((t) => !seen.has(t.key)).slice(0, 6);
       pickGrid.innerHTML = picks.length
@@ -206,11 +203,10 @@ export async function render(root) {
       // 记录一份，供点击播放
       root._picks = picks;
     } catch {
-      pickGrid.innerHTML = emptyState({ iconName: 'wifi_off', title: '推荐加载失败' });
+      if (!signal.aborted && pickGrid.isConnected) {
+        pickGrid.innerHTML = emptyState({ iconName: 'wifi_off', title: '推荐加载失败' });
+      }
     }
   }
 
-  return () => {
-    if (sponsorTimer) clearTimeout(sponsorTimer);
-  };
 }

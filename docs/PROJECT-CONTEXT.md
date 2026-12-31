@@ -58,7 +58,7 @@ BMFreeMusic/
 ├── android/                   安卓工程（无 Gradle）
 │   ├── build-apk.sh           一条命令出 APK
 │   ├── AndroidManifest.xml    package=com.bmfreemusic.app, versionCode=161, versionName=1.2.2
-│   ├── bmfm.keystore          签名密钥（密码 bmfm123456，别名 bmfm）—— 已入库
+│   ├── bmfm.keystore          签名密钥（密码 <LOCAL_SIGNING_PASSWORD>，别名 bmfm）—— 已入库
 │   ├── res/                   mipmap 各级图标 + values/strings.xml
 │   ├── test/TestAgg.java
 │   └── java/com/bmfreemusic/app/
@@ -456,7 +456,7 @@ bash android/build-apk.sh
 3. 校验方式要**逐源文件检查对应 class 是否存在**（`rel` 去掉 `java/` 和 `build/gen/` 前缀 → `build/classes/<rel>.class`），缺一个就 `exit 1`；只比对 class 总数 <10 会漏判
 
 ### 签名
-`android/bmfm.keystore`，密码 `bmfm123456`，别名 `bmfm`。
+`android/bmfm.keystore`，密码 `<LOCAL_SIGNING_PASSWORD>`，别名 `bmfm`。
 证书 SHA-256：`ad2733836cb5d022dc6a2536ab1c2c1e2d6010ecdadab2938d555f76fb25547b`
 DN=`CN=BM Free Music, OU=App, O=BM, L=Beijing, ST=Beijing, C=CN`
 **必须入库**（.gitignore 用 `!android/bmfm.keystore` 放行），否则换机后无法覆盖安装。

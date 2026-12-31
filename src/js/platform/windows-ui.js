@@ -5,7 +5,7 @@
  * 启动文件核对与重新定位、托盘续播的 Media Session 去重（不在主进程重复注册媒体键）。
  */
 import { store } from '../core/store.js';
-import { player } from '../core/player.js';
+import { player, playbackSession } from '../core/player.js';
 import { getList, openMenu, confirmDialog } from '../ui/components.js';
 import { toastSuccess, toastError, toastInfo, toast } from '../ui/toast.js';
 import { taskbar } from '../ui/taskbar.js';
@@ -310,6 +310,8 @@ export async function initWindowsUi() {
     e.preventDefault();
     e.stopPropagation();
     document.querySelectorAll('.track.is-selected').forEach((el) => { if (el !== row) el.classList.remove('is-selected'); });
+    const searchList = row.closest('#resultBody');
+    if (searchList && row.dataset.gkey) searchList.dataset.selectedGroup = row.dataset.gkey;
     row.classList.add('is-selected');
   }, true);
 
@@ -403,10 +405,7 @@ export async function initWindowsUi() {
 
   // 6. 托盘指令 → 主窗口唯一 player；不在主进程注册媒体键以免与 Media Session 重复切歌
   d.onCommand?.((cmd) => {
-    if (cmd === 'play') void player.resume();
-    else if (cmd === 'pause') player.pause();
-    else if (cmd === 'next') void player.next(true);
-    else if (cmd === 'prev') player.prev();
+    void playbackSession.send(cmd === 'prev' ? 'previous' : cmd);
   });
 
   // 7. 当前播放同步给托盘与系统防休眠

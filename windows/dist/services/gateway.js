@@ -506,6 +506,7 @@ class Gateway {
             cookie: typeof body.cookie === 'string' ? body.cookie : undefined,
             body: typeof body.body === 'string' ? body.body : undefined,
             headers: body.headers && typeof body.headers === 'object' ? body.headers : undefined,
+            signal: req.signal,
             lookup: this.lookup,
             headerTimeoutMs: 15000,
         });
@@ -591,6 +592,23 @@ class Gateway {
         const ref = u.searchParams.get('ref') || '';
         if (!target || target.startsWith('data:'))
             return new Response(null, { status: 400 });
+        const requestedSize = Number(u.searchParams.get('size'));
+        const size = Number.isInteger(requestedSize) && requestedSize > 0
+            ? Math.min(requestedSize, 1024) : 0;
+        const { coverCache, resizeCover } = this.options;
+        const key = size && coverCache && resizeCover ? coverCache.key(target, ref, size) : null;
+        const generation = coverCache?.generation ?? 0;
+        const imageResponse = (bytes, status, type, cacheControl) => new Response(Uint8Array.from(bytes), {
+            status,
+            headers: corsHeaders({
+                'Content-Type': type,
+                'Cache-Control': cacheControl,
+                'X-Content-Type-Options': 'nosniff',
+            }),
+        });
+        const cached = key && coverCache?.get(key);
+        if (cached)
+            return imageResponse(cached, 200, 'image/png', 'no-store');
         const upstream = await safeFetchRaw(target, {
             method: 'GET',
             referer: ref || undefined,
@@ -601,14 +619,18 @@ class Gateway {
         try {
             const buf = await readBodyLimited(upstream.response, 8 * 1024 * 1024, 20000, upstream.abortController);
             const ct = upstream.response.headers.get('content-type') || 'image/jpeg';
-            return new Response(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength), {
-                status: upstream.response.status,
-                headers: corsHeaders({
-                    'Content-Type': ct,
-                    'Cache-Control': upstream.response.ok ? 'public, max-age=3600' : 'no-store',
-                    'X-Content-Type-Options': 'nosniff',
-                }),
-            });
+            if (key && upstream.response.ok && ct.startsWith('image/')) {
+                let thumbnail = null;
+                try {
+                    thumbnail = resizeCover(Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength), size);
+                }
+                catch { /* Keep the original image. */ }
+                if (thumbnail?.length) {
+                    coverCache.put(key, thumbnail, generation);
+                    return imageResponse(thumbnail, 200, 'image/png', 'no-store');
+                }
+            }
+            return imageResponse(buf, upstream.response.status, ct, upstream.response.ok && !key ? 'public, max-age=3600' : 'no-store');
         }
         finally {
             upstream.cleanup();

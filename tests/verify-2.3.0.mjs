@@ -341,7 +341,7 @@ await check('app.js 路由序号守卫 + 同步清理 + 滚动恢复 + 方向首
   assert.match(app, /const rt = \+\+routeSeq/);
   assert.match(app, /if \(rt !== routeSeq\) \{[\s\S]*?retCleanup/);
   const clearIdx = app.indexOf('root.innerHTML = \'\';', app.indexOf('async function route()'));
-  const awaitIdx = app.indexOf('await view.render(root, params)');
+  const awaitIdx = app.indexOf('await view.render(root, params');
   assert.ok(clearIdx > 0 && clearIdx < awaitIdx, '必须在新 render 前同步清空旧 DOM 与执行旧 cleanup');
   assert.match(app, /scrollPosMap\.get\(h\)/);
   assert.match(app, /isSeekDragging\(\) && !force/);
@@ -443,6 +443,61 @@ await check('长列表与任务进度：分组键复用行、rAF 合并绘制、
   assert.match(css, /\.taskbar__fill\s*\{[^}]*transform:\s*scaleX\(0\)/);
   assert.match(css, /content-visibility:\s*auto/);
   assert.match(css, /\.row-enter/);
+});
+
+await check('Windows 交叉淡化失焦后不重启，恢复焦点后可继续', () => {
+  const originalState = store.state;
+  const originalHasFocus = document.hasFocus;
+  const originalHidden = document.hidden;
+  const updates = [];
+  const fixture = {
+    state: 'playing',
+    audio: { paused: false },
+    crossfade: { update: (input) => updates.push(input) },
+  };
+  let focused = false;
+  try {
+    document.hasFocus = () => focused;
+    document.hidden = false;
+    store.state = { ...originalState, queue: [mk('a'), mk('b')], queueIndex: 0,
+      queueEntryIds: ['a', 'b'], settings: { autoNext: true, crossfadeSeconds: 3 } };
+    const tick = () => player._updateCrossfade.call(fixture);
+    tick();
+    assert.equal(updates.length, 0);
+    focused = true;
+    tick();
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].entryId, 'b');
+    assert.equal(updates[0].valid(), true);
+    focused = false;
+    tick();
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].valid(), false);
+    focused = true;
+    document.hidden = true;
+    tick();
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].valid(), false);
+    document.hidden = false;
+    tick();
+    assert.equal(updates.length, 2);
+  } finally {
+    store.state = originalState;
+    document.hasFocus = originalHasFocus;
+    document.hidden = originalHidden;
+  }
+});
+
+await check('Windows 忽略旧设置的桌面歌词开关', async () => {
+  const { deskLyrics } = await import('../src/js/ui/desklyrics.js');
+  const before = window.bmfmDesktop;
+  window.bmfmDesktop = {};
+  try {
+    assert.equal(deskLyrics.enable(), false);
+  } finally {
+    if (before === undefined) delete window.bmfmDesktop;
+    else window.bmfmDesktop = before;
+  }
 });
 
 console.log(`\n结果：${passed} 通过，${failures.length} 失败`);

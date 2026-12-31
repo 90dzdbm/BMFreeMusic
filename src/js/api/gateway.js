@@ -50,15 +50,13 @@ export function looseJSON(text) {
  * 通过本地代理请求上游，返回 { status, contentType, text }
  */
 export async function proxyFetch(target, opts = {}) {
-  const { referer = '', cookie = '', method = 'GET', body = null, headers = {}, timeout = 15000 } = opts;
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeout);
-  try {
+  const { referer = '', cookie = '', method = 'GET', body = null, headers = {}, timeout = 15000, signal } = opts;
+  return withRequestSignal(signal, timeout, async (requestSignal) => {
     const res = await fetch(`${prefix()}/raw`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ url: target, referer, cookie, method, body, headers }),
-      signal: ctrl.signal,
+      signal: requestSignal,
     });
     const text = await res.text();
     return {
@@ -67,8 +65,20 @@ export async function proxyFetch(target, opts = {}) {
       text,
       ok: res.ok,
     };
+  });
+}
+
+async function withRequestSignal(signal, timeout, request) {
+  const ctrl = new AbortController();
+  const abort = () => ctrl.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener('abort', abort);
+  const timer = setTimeout(() => ctrl.abort(), timeout);
+  try {
+    return await request(ctrl.signal);
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
 }
 
@@ -95,11 +105,15 @@ export function streamUrl(target, referer = '') {
 }
 
 /** 把上游图片包成同源地址 */
-export function imgUrl(target, referer = '') {
+export function imgUrl(target, referer = '', size = 0) {
   if (!target) return '';
   if (target.startsWith('data:') || target.startsWith('blob:')) return target;
   const q = new URLSearchParams({ u: target });
   if (referer) q.set('ref', referer);
+  if (Number.isInteger(size) && size > 0) {
+    const limit = store.settings.lowMemoryMode === true ? 96 : 1024;
+    q.set('size', String(Math.min(size, limit)));
+  }
   return `${prefix()}/img?${q.toString()}`;
 }
 
@@ -111,25 +125,23 @@ export async function apiFetch(base, path, opts = {}) {
 }
 
 /** 直接请求本地服务自己的扩展端点（聚合站适配等） */
-export async function localAPI(path, params = {}, timeout = 20000) {
+export async function localAPI(path, params = {}, timeout = 20000, signal) {
   const q = new URLSearchParams();
   Object.entries(params).forEach(([k, v]) => {
     if (v !== undefined && v !== null && v !== '') q.set(k, v);
   });
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeout);
   try {
-    const res = await fetch(`${prefix()}${path}?${q.toString()}`, { signal: ctrl.signal });
-    const text = await res.text();
-    try {
-      return JSON.parse(text);
-    } catch {
-      return { ok: false, error: `响应解析失败 (HTTP ${res.status})` };
-    }
+    return await withRequestSignal(signal, timeout, async (requestSignal) => {
+      const res = await fetch(`${prefix()}${path}?${q.toString()}`, { signal: requestSignal });
+      const text = await res.text();
+      try {
+        return JSON.parse(text);
+      } catch {
+        return { ok: false, error: `响应解析失败 (HTTP ${res.status})` };
+      }
+    });
   } catch (e) {
     return { ok: false, error: e.message };
-  } finally {
-    clearTimeout(timer);
   }
 }
 

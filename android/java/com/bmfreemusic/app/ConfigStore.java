@@ -4,6 +4,8 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Environment;
 
+import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -146,6 +148,30 @@ public class ConfigStore {
         } catch (Throwable ignored) { }
 
         return bestJson != null ? bestJson : "";
+    }
+
+    /** All readable legacy copies, with labels independent of the device's filesystem paths. */
+    public String legacyCopies() throws JSONException {
+        JSONArray copies = new JSONArray();
+        File[] files = candidates();
+        String[] ids = {"shared-root", "documents", "app-external", "app-private"};
+        for (int i = 0; i < files.length; i++) {
+            File file = files[i];
+            if (file == null || !file.isFile()) continue;
+            try {
+                addLegacyCopy(copies, ids[i], readAll(file), file.lastModified());
+            } catch (Exception ignored) { /* parse and read failures do not shadow usable copies */ }
+        }
+        addLegacyCopy(copies, "preferences", prefs.getString(KEY_STATE, ""), 0);
+        return copies.toString();
+    }
+
+    private static void addLegacyCopy(JSONArray copies, String id, String raw, long timestamp) throws JSONException {
+        JSONObject state;
+        try { state = new JSONObject(raw); }
+        catch (JSONException invalidDocument) { return; }
+        long savedAt = state.optLong("_savedAt", 0);
+        copies.put(new JSONObject().put("id", id).put("savedAt", savedAt > 0 ? savedAt : timestamp).put("state", state));
     }
 
     /* ------------------------------------------------------------------

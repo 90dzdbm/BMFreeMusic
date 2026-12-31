@@ -12,6 +12,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const windowsDir = path.resolve(here, '..');
 const repoRoot = path.resolve(windowsDir, '..');
 const outDir = path.join(windowsDir, '.build', 'app-frontend');
+const sqliteDir = path.join(windowsDir, '.build', 'sqlite-runtime');
 
 function rmDirSafe(dir) {
   if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
@@ -77,16 +78,28 @@ if (fs.existsSync(manifestFile)) fs.copyFileSync(manifestFile, path.join(outDir,
 // 4. 生成桌面版 index.html
 const rootHtmlPath = path.join(repoRoot, 'index.html');
 let html = fs.readFileSync(rootHtmlPath, 'utf8');
-if (!html.includes('<script type="module" src="./src/js/app.js"></script>')) {
+if (!html.includes('data-entry="./src/js/app.js"')) {
   throw new Error('stage.mjs: 根 index.html 未找到预期的 app.js 入口标签，桌面入口替换失败');
 }
 html = html.replace('<html lang="zh-CN"', '<html lang="zh-CN" data-platform="windows"');
 html = html.replaceAll('href="./assets/logo.svg"', 'href="./assets/icon-512.png"');
 html = html.replace(
-  '<script type="module" src="./src/js/app.js"></script>',
-  '<link rel="stylesheet" href="./src/css/windows.css" />\n  <script type="module" src="./src/js/platform/boot-windows.js"></script>',
+  'data-entry="./src/js/app.js"',
+  'data-entry="./src/js/platform/boot-windows.js"',
 );
+html = html.replace('</head>', '  <link rel="stylesheet" href="./src/css/windows.css">\n</head>');
 fs.writeFileSync(path.join(outDir, 'index.html'), html, 'utf8');
 
+const { buildCompatibility } = await import('./build-compat.mjs');
+await buildCompatibility({ outfile: path.join(outDir, 'compat.js'), desktop: true });
+const { buildRemoteQr } = await import('./build-remote-qr.mjs');
+await buildRemoteQr(path.join(outDir, 'remote-qr.js'));
+
 assertNoAndroidManifest(outDir);
+fs.mkdirSync(sqliteDir, { recursive: true });
+const sqlitePackage = path.join(windowsDir, 'node_modules', 'sql.js');
+for (const name of ['sql-wasm.js', 'sql-wasm.wasm']) {
+  fs.copyFileSync(path.join(sqlitePackage, 'dist', name), path.join(sqliteDir, name));
+}
+fs.copyFileSync(path.join(sqlitePackage, 'LICENSE'), path.join(sqliteDir, 'LICENSE'));
 console.log(`[stage] desktop frontend ready -> ${outDir}`);

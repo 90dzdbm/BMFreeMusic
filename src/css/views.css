@@ -121,30 +121,6 @@
   .hero h1 { font-size: 28px; }
 }
 
-.sponsor-entry {
-  margin-top: var(--sp-4);
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  padding: var(--sp-3) var(--sp-4);
-  border-radius: var(--r-lg);
-  background: var(--bg-cell);
-  box-shadow: 0 0 0 0.5px color-mix(in srgb, var(--separator) 35%, transparent);
-}
-.sponsor-entry__icon {
-  width: 36px;
-  height: 36px;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  background: color-mix(in srgb, var(--red) 14%, var(--bg-cell));
-  color: var(--red);
-  flex: 0 0 auto;
-}
-.sponsor-entry__text { flex: 1; min-width: 0; }
-.sponsor-entry__title { font: var(--text-headline); font-size: 14px; }
-.sponsor-entry__desc { font: var(--text-footnote); color: var(--label-2); margin-top: 1px; }
-
 /* ---------- 歌单页头 ---------- */
 .pl-head {
   display: flex;
@@ -524,6 +500,10 @@
    ========================================================================== */
 .nowplaying {
   position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   z-index: 150;
   overflow: hidden;
@@ -570,6 +550,10 @@
 /* 低分辨率静态模糊背景层：只过渡 opacity，切歌不做模糊半径动画 */
 .nowplaying__bg {
   position: absolute;
+  top: -36px;
+  right: -36px;
+  bottom: -36px;
+  left: -36px;
   inset: -36px;
   background-size: cover;
   background-position: center;
@@ -582,6 +566,10 @@
 .nowplaying::after {
   content: '';
   position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   background: rgba(8, 8, 10, 0.52);
   pointer-events: none;
@@ -643,10 +631,15 @@ body.np-handoff-playing #pbCover { opacity: 0; }
   height: 100%;
   max-width: 1100px;
   margin: 0 auto;
-  padding: calc(var(--sp-4) + env(safe-area-inset-top, 0px)) clamp(var(--sp-4), 4vw, var(--sp-10))
-           calc(var(--sp-5) + env(safe-area-inset-bottom, 0px));
+  padding: var(--sp-4);
   display: flex;
   flex-direction: column;
+}
+@supports (padding: clamp(12px, 4vw, 24px)) {
+  .nowplaying__inner {
+    padding: calc(var(--sp-4) + env(safe-area-inset-top, 0px)) clamp(var(--sp-4), 4vw, var(--sp-10))
+             calc(var(--sp-5) + env(safe-area-inset-bottom, 0px));
+  }
 }
 .nowplaying__bar {
   display: flex;
@@ -679,7 +672,7 @@ body.np-handoff-playing #pbCover { opacity: 0; }
   box-shadow: 0 24px 56px rgba(0, 0, 0, 0.55);
   background: rgba(255, 255, 255, 0.08);
 }
-.np-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.np-art img { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; }
 .np-cover-next { opacity: 0; transition: opacity var(--dur-cover) var(--ease-standard); }
 .np-cover-next.is-showing { opacity: 1; }
 .np-cover-main { transition: opacity var(--dur-cover) var(--ease-standard); }
@@ -806,6 +799,13 @@ body.np-handoff-playing #pbCover { opacity: 0; }
   font-weight: 500;
 }
 .np-lyric-line.is-active .np-lyric-text { transform: scale(1.02); }
+.np-lyric-text.is-word-timed .np-lyric-word { opacity: .62; }
+.np-lyric-text.is-word-timed .is-word-sung,
+.np-lyric-text.is-word-timed .is-word-current { opacity: 1; }
+.np-lyric-text.is-word-timed .is-word-current { text-decoration: underline; text-underline-offset: .15em; }
+.scrim.np-calibration-scrim { z-index: 280; }
+.np-calibration__value { display: block; font-variant-numeric: tabular-nums; margin-block-end: 12px; }
+.np-calibration__controls { display: flex; flex-wrap: wrap; gap: 8px; }
 .np-lyric-line.is-jumpable { background: rgba(255, 255, 255, 0.08); color: rgba(255, 255, 255, 0.92); }
 .np-lyric-jump {
   position: absolute;
@@ -821,10 +821,8 @@ body.np-handoff-playing #pbCover { opacity: 0; }
   cursor: pointer;
   opacity: 0;
   pointer-events: none;
-  transition: opacity var(--dur-lyric) var(--ease-standard);
 }
-.np-lyric-line.is-jumpable .np-lyric-jump,
-.np-lyric-jump:focus-visible {
+.np-lyric-line.is-jumpable .np-lyric-jump {
   opacity: 1;
   pointer-events: auto;
 }
@@ -978,7 +976,6 @@ body.np-handoff-playing #pbCover { opacity: 0; }
 .hero__eyebrow,
 .hero > p,
 .section__hint,
-.sponsor-entry__desc,
 .platform-card__desc,
 .muted-note,
 .sponsor-page__desc,

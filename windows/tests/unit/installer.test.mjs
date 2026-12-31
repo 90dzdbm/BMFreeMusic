@@ -2,6 +2,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { createPackage } from '@electron/asar';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -82,11 +85,39 @@ test('桌面暂存目录排除安卓工程并硬校验', () => {
   has(stageScript, 'assertNoAndroidManifest');
 });
 
-test('Windows 安装器、应用与统一发行清单共用 2.1.2 版本号', () => {
+test('Windows 安装器与应用使用同一候选版本，已发布版本允许落后', () => {
   const pkg = JSON.parse(read('package.json'));
-  assert.equal(pkg.version, '2.1.2');
-  assert.equal(pkg.versionLabel, '2.1.2');
-  has(read(path.join('main', 'types.ts')), "WINDOWS_VERSION = '2.1.2'");
-  has(setup, 'const string Version = "2.1.2"');
-  has(buildScript, "const VERSION_LABEL = '2.1.2'");
+  const { windows } = JSON.parse(read('../latest.json'));
+  assert.ok(windows.current.localeCompare(pkg.version, undefined, { numeric: true }) <= 0);
+  assert.equal(pkg.versionLabel, pkg.version);
+  has(read(path.join('main', 'types.ts')), `WINDOWS_VERSION = '${pkg.version}'`);
+  has(setup, `const string Version = "${pkg.version}"`);
+  has(buildScript, "const VERSION_LABEL = JSON.parse(fs.readFileSync(path.join(windowsDir, 'package.json'), 'utf8')).versionLabel");
+});
+
+
+test('安装脚本在编译前拒绝重用旧版 Electron 载荷', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bmfm-installer-version-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, 'fixture');
+  const resources = path.join(root, 'BMFreeMusic-win32-x64', 'resources');
+  fs.mkdirSync(source);
+  fs.mkdirSync(resources, { recursive: true });
+  fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify({
+    version: '0.0.1', versionLabel: '0.0.1',
+  }));
+  await createPackage(source, path.join(resources, 'app.asar'));
+
+  const result = spawnSync(process.execPath, [
+    path.join(winRoot, 'scripts', 'build-installer.mjs'), '--skip-package', '--no-release',
+  ], {
+    env: { ...process.env, BMFM_FORGE_OUT_DIR: root },
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /安装包版本不一致.*应用 0\.0\.1/);
+  assert.equal(fs.existsSync(path.join(root, 'installer')), false);
 });

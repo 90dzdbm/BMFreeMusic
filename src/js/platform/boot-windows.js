@@ -1,7 +1,7 @@
 /**
  * boot-windows.js — Windows 桌面唯一入口（由 scripts/stage.mjs 替换 index.html 的 app.js 标签注入）
  * 顺序硬性约束：
- *   1. 先从主进程读取状态快照到内存，并强制桌面能力约束（deskLyrics=false、剔除未接入聚合站）；
+ *   1. 先从主进程读取状态快照到内存，并剔除未接入的聚合站；
  *   2. 安装同步 store 桥（Store 构造函数同步 load 无需改成 Promise）；
  *   3. 动态 import 一次 app.js（保证整页只执行一次 app.js）；
  *   4. 启动桌面集成（托盘指令、窗口恢复定位当前句、拖放、右键、双击、侧键、下载与文件核对）。
@@ -9,6 +9,8 @@
  * 失败即白屏是不允许的：任何一步抛错都渲染成可读的错误页，并回报主进程弹原生提示框。
  */
 import { buildInitialDesktopState, createDesktopStoreBridge } from './windows.js';
+import { readLocalState } from '../core/storage/legacy.js';
+import { useCheckpointRepository } from '../core/storage/checkpoint.js';
 
 function describeError(err) {
   if (!err) return '未知错误';
@@ -50,6 +52,7 @@ function renderBootFailure(text) {
 async function reportBootFailure(err) {
   const text = describeError(err);
   console.error('[boot-windows] 启动失败', err);
+  window.bmfmStartup?.fail('DESKTOP_BOOT_FAILURE', false);
   renderBootFailure(text);
   try {
     await window.bmfmDesktop?.reportBootFailure?.(text);
@@ -64,23 +67,26 @@ async function bootDesktop() {
     throw new Error('桌面桥未就绪（window.bmfmDesktop 缺失），请通过 BM Free Music 桌面应用启动。');
   }
 
-  let snap = null;
-  try {
-    snap = await desk.loadState();
-  } catch (e) {
-    console.error('[boot-windows] loadState 失败', e);
-    snap = { revision: 0, seq: 0, state: null, accounts: {} };
-  }
+  window.bmfmStartup?.mark('bridge', 'Windows 桥接已连接');
+  window.bmfmStartup?.mark('storage', '读取本地数据');
+  const snap = await desk.loadState();
   if (snap && snap.recoveredFrom) {
     try { sessionStorage.setItem('bmfm:recovered', String(snap.recoveredFrom)); } catch { /* noop */ }
   }
 
-  const initialState = buildInitialDesktopState(snap);
-  // 让 localStorage 与文件快照初始基线一致，避免 tryRestoreFromNative 误判
-  try { localStorage.setItem('bmfm:state:v1', JSON.stringify(initialState)); } catch { /* noop */ }
+  const legacy = !snap?.state && !snap?.revision ? readLocalState() : null;
+  const initialState = buildInitialDesktopState(legacy ? { ...snap, state: legacy } : snap);
 
   const bridge = createDesktopStoreBridge(desk, snap, initialState);
   window.__BMFM_WINDOWS_STORE__ = bridge;
+  if (legacy && !bridge.readOnly) {
+    bridge.save(initialState);
+    if (!(await bridge.flush()).ok) throw new Error('旧数据尚未成功写入桌面存储');
+  }
+  if (!bridge.readOnly && typeof desk.readCheckpoint === 'function') {
+    try { await useCheckpointRepository(desk); }
+    catch { console.warn('[boot-windows] 无法打开播放进度存储'); }
+  }
 
   // 只动态导入一次 app.js（模块缓存亦保证只执行一次）
   await import('../app.js');

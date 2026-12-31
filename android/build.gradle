@@ -1,0 +1,67 @@
+plugins {
+    id "com.android.application" version "8.9.1"
+}
+
+def manifestFile = file("AndroidManifest.xml")
+def manifestXml = new XmlSlurper(false, false).parse(manifestFile)
+def webRoot = rootProject.projectDir.parentFile
+def webAssets = layout.buildDirectory.dir("generated/bmfmAssets")
+def remoteQrBundle = layout.buildDirectory.file("generated/qr/remote-qr.js")
+def compatBundle = layout.buildDirectory.file("generated/compat/compat.js")
+
+android {
+    namespace "com.bmfreemusic.app"
+    compileSdk 36
+
+    defaultConfig {
+        applicationId "com.bmfreemusic.app"
+        minSdk 23
+        targetSdk 34
+        versionCode manifestXml.@'android:versionCode'.text().toInteger()
+        versionName manifestXml.@'android:versionName'.text()
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile manifestFile
+            java.srcDirs = ["java", "media3/java"]
+            res.srcDirs = ["res"]
+            assets.srcDirs = [webAssets]
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation "androidx.media3:media3-exoplayer:1.6.1"
+    implementation "androidx.media3:media3-session:1.6.1"
+    implementation "com.squareup.okhttp3:okhttp:4.12.0"
+}
+
+tasks.register("stageWeb", Sync) {
+    from(new File(webRoot, "index.html"))
+    from(new File(webRoot, "src")) { into "src" }
+    from(new File(webRoot, "assets")) { into "assets" }
+    from compatBundle
+    from remoteQrBundle
+    dependsOn "buildWebCompatibility", "buildRemoteQr"
+    into webAssets
+}
+tasks.register("buildWebCompatibility", Exec) {
+    workingDir webRoot
+    inputs.dir new File(webRoot, "src/js")
+    inputs.files(new File(webRoot, "windows/scripts/build-compat.mjs"), new File(webRoot, "windows/package-lock.json"))
+    outputs.file compatBundle
+    commandLine "node", "windows/scripts/build-compat.mjs", compatBundle.get().asFile.absolutePath
+}
+tasks.register("buildRemoteQr", Exec) {
+    workingDir webRoot
+    inputs.files(new File(webRoot, "windows/scripts/build-remote-qr.mjs"), new File(webRoot, "windows/package-lock.json"))
+    outputs.file remoteQrBundle
+    commandLine "node", "windows/scripts/build-remote-qr.mjs", remoteQrBundle.get().asFile.absolutePath
+}
+tasks.named("preBuild").configure { dependsOn "stageWeb" }

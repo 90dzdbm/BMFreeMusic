@@ -4,15 +4,21 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { extractFile } from '@electron/asar';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const windowsDir = path.resolve(here, '..');
 const repoRoot = path.resolve(windowsDir, '..');
-const outApp = path.join(windowsDir, 'out', 'BMFreeMusic-win32-x64');
-const buildDir = path.join(windowsDir, '.build');
+const forgeOut = process.env.BMFM_FORGE_OUT_DIR
+  ? path.resolve(process.env.BMFM_FORGE_OUT_DIR)
+  : path.join(windowsDir, 'out');
+const outApp = path.join(forgeOut, 'BMFreeMusic-win32-x64');
+const buildDir = process.argv.includes('--no-release')
+  ? path.join(forgeOut, 'installer')
+  : path.join(windowsDir, '.build');
 const installerSrc = path.join(windowsDir, 'installer');
 const csc = 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe';
-const VERSION_LABEL = '2.3.0';
+const VERSION_LABEL = JSON.parse(fs.readFileSync(path.join(windowsDir, 'package.json'), 'utf8')).versionLabel;
 
 const log = (...a) => console.log('[build-installer]', ...a);
 
@@ -35,6 +41,20 @@ function compile(src, outFile) {
 // 1. Electron 打包（产出 out/BMFreeMusic-win32-x64，其中 BMFreeMusic.exe 是 Electron 本体）
 if (!process.argv.includes('--skip-package')) {
   run('npm', ['run', 'package'], windowsDir, true);
+}
+
+// Reused package output must describe the same version as the installer.
+const packagedManifest = JSON.parse(
+  extractFile(path.join(outApp, 'resources', 'app.asar'), 'package.json').toString('utf8'),
+);
+const setupSource = path.join(installerSrc, 'setup.cs');
+const setupVersion = fs.readFileSync(setupSource, 'utf8').match(/const string Version = "([^"]+)";/)?.[1];
+if (packagedManifest.version !== VERSION_LABEL
+    || packagedManifest.versionLabel !== VERSION_LABEL
+    || setupVersion !== VERSION_LABEL) {
+  throw new Error(
+    `安装包版本不一致：目标 ${VERSION_LABEL}，应用 ${packagedManifest.version}，显示版本 ${packagedManifest.versionLabel}，安装器 ${setupVersion}`,
+  );
 }
 
 // 2. 编译启动器
@@ -116,7 +136,7 @@ let payloadSize = 0;
 
 // 5. 编译安装程序并把载荷拼到尾部：[载荷][uint32 载荷长度][uint32 标志]
 const setupExe = path.join(buildDir, 'setup.exe');
-compile(path.join(installerSrc, 'setup.cs'), setupExe);
+compile(setupSource, setupExe);
 const finalExe = path.join(buildDir, `BMFreeMusic-${VERSION_LABEL}-win-x64-setup.exe`);
 fs.copyFileSync(setupExe, finalExe);
 const trailer = Buffer.alloc(8);
@@ -127,8 +147,10 @@ fs.appendFileSync(finalExe, trailer);
 log('installer', finalExe, (fs.statSync(finalExe).size / 1048576).toFixed(1), 'MB');
 
 // 6. 同步到 Releases
-const releases = path.join(repoRoot, 'Releases');
-fs.mkdirSync(releases, { recursive: true });
-const released = path.join(releases, path.basename(finalExe));
-fs.copyFileSync(finalExe, released);
-log('released', released);
+if (!process.argv.includes('--no-release')) {
+  const releases = path.join(repoRoot, 'Releases');
+  fs.mkdirSync(releases, { recursive: true });
+  const released = path.join(releases, path.basename(finalExe));
+  fs.copyFileSync(finalExe, released);
+  log('released', released);
+}

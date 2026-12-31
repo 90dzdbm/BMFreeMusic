@@ -2,7 +2,7 @@
  * windows.js — Windows 桌面运行时核心（纯逻辑 + Store 桥）
  * 设计要点：
  *  - 启动时由 boot-windows.js 先 loadState 注入内存快照，再动态 import app.js（Store 构造保持同步）；
- *  - 状态写盘走 StateService 串行写（revision + clientId + seq 防过期覆盖），账号由主进程拆到 accounts.json；
+ *  - 状态写盘走 StateService 串行写，使用 revision、clientId 和 seq 防止过期覆盖；
  *  - 本地文件只以稳定 fileId 引用，不写死绝对路径、不用 blob: 临时地址，移动后可用 fileId 重新定位；
  *  - 导入安卓备份前过滤聚合站源、桌面歌词、proxyPrefix、blob: URL、安卓下载任务与路径。
  */
@@ -203,6 +203,8 @@ export function createDesktopStoreBridge(desk, initialSnapshot, initialState) {
         if (res && res.ok) {
           revision = Number(res.revision) || revision;
           lastError = null;
+        } else if (res?.conflict) {
+          lastError = res.reason || '曲库在其他会话中已更新';
         } else if (res && res.stale) {
           // 过期：对齐主进程最新 revision / seq，直接把该批次重投一次；更新期间若有新 save 会在下一轮发送
           revision = Math.max(revision, Number(res.revision) || 0);
@@ -224,6 +226,13 @@ export function createDesktopStoreBridge(desk, initialSnapshot, initialState) {
 
   return {
     loadSync() { return memoryState; },
+    readOnly: initialSnapshot?.storage === 'read-only',
+    migrationCopies: () => desk.migrationCopies?.() ?? [],
+    backups: typeof desk.createLocalBackup === 'function' ? {
+      createBackup: (kind) => desk.createLocalBackup(kind),
+      listBackups: () => desk.listLocalBackups(),
+      readBackup: (id) => desk.readLocalBackup(id),
+    } : null,
     save(state) {
       try {
         const copy = JSON.parse(JSON.stringify(state));

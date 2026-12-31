@@ -7,6 +7,7 @@ import { getPlaylist } from '../api/sources.js';
 import { imgUrl } from '../api/gateway.js';
 import { failInfo, isHideable } from '../core/playfail.js';
 import { precheckBatch } from '../core/precheck.js';
+import { currentPrecheckPolicy } from '../core/precheck-policy.js';
 import {
   tracklistHTML, skeletonTracks, emptyState, coverOf, placeholderCover,
   openMenu, confirmDialog, promptDialog,
@@ -66,7 +67,7 @@ async function renderOnline(root, source, id) {
     return;
   }
 
-  const cover = pl.cover ? imgUrl(pl.cover) : placeholderCover();
+  const cover = pl.cover ? imgUrl(pl.cover, '', 320) : placeholderCover();
 
   root.innerHTML = `
     <div class="view">
@@ -110,8 +111,11 @@ async function renderOnline(root, source, id) {
   });
 
   let autoDisposed = false;
+  let precheckController;
   const runAutoCheck = async (force = false) => {
     if (!pl.tracks.length) return;
+    const policy = currentPrecheckPolicy(store.settings, force);
+    if (!policy.enabled || (!force && !policy.all)) return;
     const textEl = root.querySelector('#plPrecheckText');
     const boxEl = root.querySelector('#plPrecheckAuto');
     const status = (msg, running) => {
@@ -119,19 +123,22 @@ async function renderOnline(root, source, id) {
       if (textEl) textEl.textContent = msg;
       boxEl?.classList.toggle('is-running', !!running);
     };
+    precheckController?.abort();
+    precheckController = new AbortController();
+    const { signal } = precheckController;
     status('自动预检中 0/…', true);
     const { done, total, good, bad, swapped } = await precheckBatch(pl.tracks.slice(0, 100), {
-      concurrency: 5,
+      concurrency: policy.concurrency,
       force,
-      swap: true,
-      shouldContinue: () => !autoDisposed,
+      signal,
+      shouldContinue: () => !autoDisposed && currentPrecheckPolicy(store.settings, force).enabled,
       onProgress: (d, t, tr, r, stat) => {
         if (autoDisposed) return;
         syncPlaylistBadges(root, [tr]);
         status(`自动预检中 ${d}/${t}（可播 ${stat.good}${stat.swapped ? `，换源 ${stat.swapped}` : ''}）`, true);
       },
     });
-    if (autoDisposed) return;
+    if (autoDisposed || signal.aborted) return;
     syncPlaylistBadges(root, pl.tracks);
     status(`自动预检完成：${good} 可播${swapped ? `（自动换源 ${swapped}）` : ''}${bad ? ` / ${bad} 暂无可用源` : ''}`, false);
   };
@@ -170,7 +177,7 @@ async function renderOnline(root, source, id) {
     }
   });
 
-  return () => { autoDisposed = true; };
+  return () => { autoDisposed = true; precheckController?.abort(); };
 }
 
 function openMenuChoice(anchor, pl) {
@@ -398,12 +405,15 @@ function syncPlaylistBadges(root, tracks) {
 
 async function runAutoPrecheck(pl, force, { limit = 50, isAlive = () => true, onUpdate = () => {} } = {}) {
   if (!pl?.tracks?.length) return;
+  const policy = currentPrecheckPolicy(store.settings, force);
+  if (!policy.enabled || (!force && !policy.all)) return;
   const list = pl.tracks.slice(0, limit);
   const { good, done, swapped } = await precheckBatch(list, {
-    concurrency: 5,
+    concurrency: policy.concurrency,
     force,
-    swap: true,
-    shouldContinue: isAlive,
+    swap: force,
+    metadataOnly: !force,
+    shouldContinue: () => isAlive() && currentPrecheckPolicy(store.settings, force).enabled,
     onProgress: (d, t, tr, r, stat) => {
       if (!isAlive()) return;
       onUpdate(`自动预检中 ${d}/${t}（可播 ${stat.good}${stat.swapped ? `，换源 ${stat.swapped}` : ''}）`, true, [tr]);

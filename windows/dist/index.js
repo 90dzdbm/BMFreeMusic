@@ -7,11 +7,21 @@ exports.GITHUB_RELEASES_PAGE = void 0;
 const electron_1 = require("electron");
 const node_path_1 = __importDefault(require("node:path"));
 const node_fs_1 = __importDefault(require("node:fs"));
+const node_crypto_1 = require("node:crypto");
+const node_os_1 = require("node:os");
+const atomic_file_1 = require("./services/atomic-file");
+const remote_listener_1 = require("./services/remote-listener");
+const remote_identity_1 = require("./services/remote-identity");
 const types_1 = require("./types");
 const protocol_1 = require("./protocol");
 const gateway_1 = require("./services/gateway");
 const library_1 = require("./services/library");
+const cover_cache_1 = require("./services/cover-cache");
 const state_1 = require("./services/state");
+const sqlite_library_1 = require("./services/sqlite-library");
+const backups_1 = require("./services/backups");
+const webdav_1 = require("./services/webdav");
+const private_library_1 = require("./services/private-library");
 const shell_1 = require("./services/shell");
 const updater_1 = require("./services/updater");
 Object.defineProperty(exports, "GITHUB_RELEASES_PAGE", { enumerable: true, get: function () { return updater_1.GITHUB_RELEASES_PAGE; } });
@@ -153,8 +163,12 @@ function bootstrapApp() {
     electron_1.app.setName('BM Free Music');
     let mainWindow = null;
     let stateService = null;
+    let playbackCheckpoint = null;
+    let webDav = null;
+    let privateLibrary = null;
     let library = null;
     let gateway = null;
+    let coverCache = null;
     let shellCtl = null;
     let closeFlushInProgress = false;
     let bootWatchdogDone = false;
@@ -170,6 +184,66 @@ function bootstrapApp() {
             }
         }
         catch { /* noop */ }
+    };
+    const remoteCalls = new Map();
+    const requestPlayback = (kind, payload) => {
+        const target = mainWindow?.webContents;
+        if (!target || target.isDestroyed())
+            return Promise.reject(new Error('播放器未连接'));
+        if (remoteCalls.size >= 16)
+            return Promise.reject(new Error('播放器正忙'));
+        return new Promise((resolve, reject) => {
+            const id = (0, node_crypto_1.randomUUID)();
+            const timer = setTimeout(() => {
+                remoteCalls.delete(id);
+                reject(new Error('播放器响应超时'));
+            }, 3000);
+            remoteCalls.set(id, (value) => {
+                clearTimeout(timer);
+                remoteCalls.delete(id);
+                if (value === undefined)
+                    reject(new Error('遥控服务已关闭'));
+                else
+                    resolve(value);
+            });
+            try {
+                target.send('bmfm:event:remote-playback', { id, kind, payload });
+            }
+            catch {
+                remoteCalls.get(id)?.(undefined);
+            }
+        });
+    };
+    const remote = new remote_listener_1.RemoteListener({
+        snapshot: (offset) => requestPlayback('snapshot', offset),
+        handoff: (action, payload, deviceId) => requestPlayback('handoff', { action, payload, deviceId }),
+        command: (command, deviceId) => {
+            const id = command.commandId;
+            if (typeof id !== 'string' || !id || id.length > 90) {
+                return requestPlayback('command', {});
+            }
+            return requestPlayback('command', { ...command, commandId: `${deviceId}:${id}` });
+        },
+    });
+    let remoteAddress = null;
+    let remoteStartGeneration = 0;
+    let startingRemote = false;
+    const remoteIdentityFile = () => node_path_1.default.join(stateService.dataDir, 'remote-identity.json');
+    const saveRemoteIdentity = (identity) => {
+        const payload = JSON.stringify(identity);
+        (0, atomic_file_1.atomicWriteVerified)(remoteIdentityFile(), payload, (data) => {
+            if (data.toString('utf8') !== payload)
+                throw new Error('无法保存遥控证书');
+        });
+    };
+    const validRemoteCertificate = (certificate, host) => !!certificate.checkIP(host) && Date.parse(certificate.validTo) > Date.now()
+        && Date.parse(certificate.validFrom) <= Date.now();
+    const closeRemote = () => {
+        remoteStartGeneration++;
+        remote.close();
+        remoteAddress = null;
+        for (const finish of remoteCalls.values())
+            finish(undefined);
     };
     const rendererDir = () => electron_1.app.isPackaged
         ? node_path_1.default.join(process.resourcesPath, 'app-frontend')
@@ -280,13 +354,163 @@ function bootstrapApp() {
             void shellCtl.handleCloseRequest();
         });
         win.on('closed', () => {
-            if (mainWindow === win)
+            if (mainWindow === win) {
+                closeRemote();
                 mainWindow = null;
+            }
         });
         win.loadURL(types_1.DESKTOP_ENTRY_URL);
         return win;
     };
+    const startRemote = async (host, port = 47853) => {
+        if (remote.listening || startingRemote)
+            throw new Error('遥控正在运行或启动中');
+        if (!electron_1.safeStorage.isEncryptionAvailable())
+            throw new Error('Windows 安全存储不可用');
+        startingRemote = true;
+        const generation = ++remoteStartGeneration;
+        try {
+            const file = remoteIdentityFile();
+            let identity = node_fs_1.default.existsSync(file) ? JSON.parse(node_fs_1.default.readFileSync(file, 'utf8')) : null;
+            let certificate = identity ? new node_crypto_1.X509Certificate(identity.pfx
+                ? Buffer.from(identity.cert, 'base64') : identity.cert) : null;
+            if (!certificate || !validRemoteCertificate(certificate, host)) {
+                if (identity && !identity.pfx)
+                    throw new Error('导入的遥控证书与地址不匹配或已过期');
+                const generated = await (0, remote_identity_1.generateRemoteIdentity)(host);
+                if (generation !== remoteStartGeneration)
+                    throw new Error('已取消启动遥控');
+                certificate = new node_crypto_1.X509Certificate(Buffer.from(generated.cert, 'base64'));
+                if (!validRemoteCertificate(certificate, host))
+                    throw new Error('生成的遥控证书无效');
+                identity = { cert: generated.cert, pfx: electron_1.safeStorage.encryptString(generated.pfx).toString('base64') };
+                saveRemoteIdentity(identity);
+            }
+            const decrypt = (value) => electron_1.safeStorage.decryptString(Buffer.from(value, 'base64'));
+            const tls = identity.pfx ? { pfx: Buffer.from(decrypt(identity.pfx), 'base64') }
+                : { cert: identity.cert, key: decrypt(identity.key) };
+            const devicesFile = node_path_1.default.join(stateService.dataDir, 'remote-devices.bin');
+            const fingerprint = certificate.fingerprint256;
+            const stored = node_fs_1.default.existsSync(devicesFile)
+                ? JSON.parse(electron_1.safeStorage.decryptString(node_fs_1.default.readFileSync(devicesFile))) : null;
+            remote.pairing.restore(stored?.fingerprint === fingerprint && Array.isArray(stored.devices)
+                ? stored.devices : [], (devices) => {
+                const encrypted = electron_1.safeStorage.encryptString(JSON.stringify({ fingerprint, devices }));
+                (0, atomic_file_1.atomicWriteVerified)(devicesFile, encrypted, (bytes) => {
+                    if (!bytes.equals(encrypted))
+                        throw new Error('无法保存配对设备');
+                });
+            });
+            const address = await remote.start(host, tls, port);
+            if (generation !== remoteStartGeneration)
+                throw new Error('已取消启动遥控');
+            remoteAddress = { ...address, fingerprint: certificate.fingerprint256 };
+            return remoteAddress;
+        }
+        finally {
+            startingRemote = false;
+        }
+    };
     const registerIpc = () => {
+        electron_1.ipcMain.handle('bmfm:remote-playback-result', (event, id, value) => {
+            assertTrusted(event);
+            if (typeof id === 'string')
+                remoteCalls.get(id)?.(value);
+        });
+        electron_1.ipcMain.handle('bmfm:remote-file-accept', async (event, id) => {
+            const win = assertTrusted(event);
+            const file = remote.files.summary();
+            if (!file || file.id !== id || file.phase !== 'pending')
+                return false;
+            const choice = await electron_1.dialog.showSaveDialog(win, { title: '保存接收文件', defaultPath: file.name });
+            return !!choice.filePath && !choice.canceled && remote.files.accept(id, choice.filePath);
+        });
+        electron_1.ipcMain.handle('bmfm:remote-file-cancel', (event, id) => {
+            assertTrusted(event);
+            return typeof id === 'string' && remote.files.cancel(id);
+        });
+        electron_1.ipcMain.handle('bmfm:remote-status', (event) => {
+            assertTrusted(event);
+            return { address: remote.listening ? remoteAddress : null, interfaces: (0, remote_listener_1.remoteInterfaces)(),
+                configured: node_fs_1.default.existsSync(remoteIdentityFile()), name: (0, node_os_1.hostname)(),
+                file: remote.files.summary(), pending: remote.pairing.pendingRequest(), devices: remote.pairing.list() };
+        });
+        electron_1.ipcMain.handle('bmfm:remote-import-identity', async (event) => {
+            const win = assertTrusted(event);
+            if (remote.listening || startingRemote)
+                throw new Error('请先关闭遥控服务');
+            if (!electron_1.safeStorage.isEncryptionAvailable())
+                throw new Error('Windows 安全存储不可用');
+            const pick = await electron_1.dialog.showOpenDialog(win, {
+                title: '导入 PEM 证书与私钥',
+                filters: [{ name: 'PEM', extensions: ['pem'] }],
+                properties: ['openFile'],
+            });
+            if (pick.canceled)
+                return false;
+            if (remote.listening || startingRemote)
+                throw new Error('请先关闭遥控服务');
+            const file = pick.filePaths[0];
+            if (node_fs_1.default.statSync(file).size > 128 * 1024)
+                throw new Error('PEM 文件过大');
+            const pem = node_fs_1.default.readFileSync(file, 'utf8');
+            const certs = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g);
+            const key = pem.match(/-----BEGIN (PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY)-----[\s\S]*?-----END \1-----/)?.[0];
+            if (!certs?.length || !key)
+                throw new Error('PEM 必须包含证书和未加密私钥');
+            const certificate = new node_crypto_1.X509Certificate(certs[0]);
+            if (!certificate.checkPrivateKey((0, node_crypto_1.createPrivateKey)(key)))
+                throw new Error('证书和私钥不匹配');
+            saveRemoteIdentity({
+                cert: certs.join('\n'),
+                key: electron_1.safeStorage.encryptString(key).toString('base64'),
+            });
+            return true;
+        });
+        electron_1.ipcMain.handle('bmfm:remote-start', (event, host) => {
+            assertTrusted(event);
+            if (typeof host !== 'string' || !(0, remote_listener_1.remoteInterfaces)().includes(host))
+                throw new Error('请选择局域网地址');
+            return startRemote(host);
+        });
+        electron_1.ipcMain.handle('bmfm:remote-stop', (event) => {
+            assertTrusted(event);
+            closeRemote();
+        });
+        electron_1.ipcMain.handle('bmfm:remote-invite', (event) => {
+            assertTrusted(event);
+            if (!remote.listening || !remoteAddress)
+                throw new Error('请先开启遥控');
+            return { address: remoteAddress, name: (0, node_os_1.hostname)(), ...remote.pairing.invite() };
+        });
+        electron_1.ipcMain.handle('bmfm:remote-confirm', (event, id, accepted) => {
+            assertTrusted(event);
+            return typeof id === 'string' && typeof accepted === 'boolean' && remote.pairing.confirm(id, accepted);
+        });
+        electron_1.ipcMain.handle('bmfm:remote-revoke', (event, id) => {
+            assertTrusted(event);
+            if (typeof id !== 'string' || !remote.pairing.revoke(id))
+                return false;
+            remote.files.cancel(undefined, id);
+            return true;
+        });
+        electron_1.ipcMain.handle('bmfm:download-temp-usage', (event) => {
+            assertTrusted(event);
+            return { bytes: library.downloadTempUsage(), limit: library_1.DOWNLOAD_TEMP_FILE_LIMIT };
+        });
+        electron_1.ipcMain.handle('bmfm:clear-download-temp', (event) => {
+            assertTrusted(event);
+            return { bytes: library.clearDownloadTemp(), limit: library_1.DOWNLOAD_TEMP_FILE_LIMIT };
+        });
+        electron_1.ipcMain.handle('bmfm:cover-cache-usage', (event) => {
+            assertTrusted(event);
+            return coverCache.usage();
+        });
+        electron_1.ipcMain.handle('bmfm:clear-cover-cache', (event) => {
+            assertTrusted(event);
+            coverCache.clear();
+            return coverCache.usage();
+        });
         electron_1.ipcMain.handle('bmfm:get-capabilities', async (event) => {
             assertTrusted(event);
             const st = stateService.dataDir;
@@ -297,7 +521,7 @@ function bootstrapApp() {
                 paths: {
                     userData: electron_1.app.getPath('userData'),
                     dataDir: st,
-                    state: stateService.statePath,
+                    state: stateService.storagePath,
                     lastGood: stateService.lastGoodPath,
                     accounts: stateService.accountsPath,
                     music: library.getMusicDir(),
@@ -315,7 +539,66 @@ function bootstrapApp() {
                 accounts: snap.accounts || {},
                 savedAt: snap.savedAt,
                 recoveredFrom: snap.recoveredFrom,
+                storage: snap.storage,
             };
+        });
+        electron_1.ipcMain.handle('bmfm:migration-copies', (event) => {
+            assertTrusted(event);
+            return stateService.migrationCopies();
+        });
+        electron_1.ipcMain.handle('bmfm:webdav', async (event, action, args) => {
+            assertTrusted(event);
+            if (!webDav || !Array.isArray(args))
+                return { error: 'BAD_REQUEST' };
+            try {
+                if (action === 'status')
+                    return { value: webDav.status() };
+                if (action === 'configure')
+                    return { value: webDav.configure(args[0]) };
+                if (action === 'disconnect')
+                    return { value: webDav.disconnect() };
+                if (action === 'cancel') {
+                    webDav.cancel(args[0]);
+                    return { value: true };
+                }
+                if (action === 'request') {
+                    const opts = args[3];
+                    return { value: await webDav.request(args[0], args[1], args[2], opts && typeof opts === 'object' ? opts : {}) };
+                }
+            }
+            catch (error) {
+                const code = error instanceof Error ? error.message : '';
+                return { error: /^[A-Z_]+$/.test(code) ? code : 'SECURE_STORAGE' };
+            }
+            return { error: 'BAD_REQUEST' };
+        });
+        electron_1.ipcMain.handle('bmfm:private-library', async (event, action, args) => {
+            assertTrusted(event);
+            if (!privateLibrary || !Array.isArray(args))
+                return { error: 'INVALID_REQUEST' };
+            try {
+                if (action === 'list')
+                    return { value: privateLibrary.list() };
+                if (action === 'connect')
+                    return { value: await privateLibrary.connect(args[0]) };
+                if (action === 'remove') {
+                    privateLibrary.remove(args[0]);
+                    return { value: true };
+                }
+                if (action === 'resource')
+                    return { value: privateLibrary.resource(args[0], args[1], args[2]) };
+                if (action === 'cancel') {
+                    privateLibrary.cancel(args[0]);
+                    return { value: true };
+                }
+                if (action === 'metadata')
+                    return { value: await privateLibrary.metadata(args[0], args[1], args[2], args[3]) };
+            }
+            catch (error) {
+                const code = error instanceof Error ? error.message : '';
+                return { error: /^[A-Z_]+$/.test(code) ? code : 'SECURE_STORAGE' };
+            }
+            return { error: 'INVALID_REQUEST' };
         });
         electron_1.ipcMain.handle('bmfm:save-state', async (event, payload) => {
             assertTrusted(event);
@@ -336,6 +619,22 @@ function bootstrapApp() {
             assertTrusted(event);
             await stateService.flush();
             return { ok: true };
+        });
+        electron_1.ipcMain.handle('bmfm:read-checkpoint', (event) => {
+            assertTrusted(event);
+            if (!playbackCheckpoint)
+                throw new Error('播放进度存储不可用');
+            return playbackCheckpoint.read();
+        });
+        electron_1.ipcMain.handle('bmfm:save-checkpoint', (event, value) => {
+            assertTrusted(event);
+            if (!playbackCheckpoint)
+                throw new Error('播放进度存储不可用');
+            playbackCheckpoint.write(value);
+        });
+        electron_1.ipcMain.handle('bmfm:local-content-id', (event, id) => {
+            assertTrusted(event);
+            return typeof id === 'string' && id.length <= 128 ? library.localContentId(id) : null;
         });
         electron_1.ipcMain.handle('bmfm:pick-audio', async (event) => {
             const win = assertTrusted(event);
@@ -402,6 +701,23 @@ function bootstrapApp() {
             node_fs_1.default.renameSync(tmp, r.filePath);
             return 'saved';
         });
+        electron_1.ipcMain.handle('bmfm:save-share-card', async (event, encoded) => {
+            const win = assertTrusted(event);
+            if (typeof encoded !== 'string' || encoded.length > 4 * 1024 * 1024)
+                return 'invalid';
+            const png = Buffer.from(encoded, 'base64');
+            if (png.length < 8 || !png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')))
+                return 'invalid';
+            const target = await electron_1.dialog.showSaveDialog(win, {
+                title: '保存分享卡片',
+                defaultPath: node_path_1.default.join(electron_1.app.getPath('documents'), `BMFreeMusic-card-${Date.now()}.png`),
+                filters: [{ name: 'PNG 图片', extensions: ['png'] }],
+            });
+            if (target.canceled || !target.filePath)
+                return 'cancelled';
+            await node_fs_1.default.promises.writeFile(target.filePath, png);
+            return 'saved';
+        });
         electron_1.ipcMain.handle('bmfm:import-backup', async (event) => {
             const win = assertTrusted(event);
             const r = await electron_1.dialog.showOpenDialog(win, {
@@ -420,6 +736,21 @@ function bootstrapApp() {
         electron_1.ipcMain.handle('bmfm:create-snapshot', async (event, reason) => {
             assertTrusted(event);
             return stateService.createRollbackSnapshot(typeof reason === 'string' ? reason.slice(0, 40) : 'pre-import');
+        });
+        electron_1.ipcMain.handle('bmfm:create-local-backup', async (event, kind) => {
+            assertTrusted(event);
+            return new backups_1.LibraryBackups(stateService, types_1.WINDOWS_VERSION).create(kind);
+        });
+        electron_1.ipcMain.handle('bmfm:list-local-backups', async (event) => {
+            assertTrusted(event);
+            return new backups_1.LibraryBackups(stateService, types_1.WINDOWS_VERSION).list();
+        });
+        electron_1.ipcMain.handle('bmfm:read-local-backup', async (event, id) => {
+            assertTrusted(event);
+            const document = new backups_1.LibraryBackups(stateService, types_1.WINDOWS_VERSION).read(id);
+            if (!document)
+                throw new Error('找不到可读取的备份。');
+            return document;
         });
         electron_1.ipcMain.handle('bmfm:rollback-import', async (event) => {
             assertTrusted(event);
@@ -465,7 +796,7 @@ function bootstrapApp() {
                 return { ok: !err, error: err || undefined };
             }
             if (kind === 'config') {
-                electron_1.shell.showItemInFolder(stateService.statePath);
+                electron_1.shell.showItemInFolder(stateService.storagePath);
                 return { ok: true };
             }
             if (kind === 'data') {
@@ -515,6 +846,14 @@ function bootstrapApp() {
         electron_1.ipcMain.handle('bmfm:check-update', async (event) => {
             assertTrusted(event);
             return await (0, updater_1.checkWindowsUpdate)(types_1.WINDOWS_VERSION);
+        });
+        electron_1.ipcMain.handle('bmfm:open-update-link', async (event, url) => {
+            assertTrusted(event);
+            if (typeof url !== 'string' || (!(0, updater_1.isWindowsInstallerUrl)(url) && !(0, updater_1.isWindowsReleasePage)(url))) {
+                return { ok: false };
+            }
+            await electron_1.shell.openExternal(url);
+            return { ok: true };
         });
         electron_1.ipcMain.handle('bmfm:open-external', async (event, url) => {
             assertTrusted(event);
@@ -569,6 +908,7 @@ function bootstrapApp() {
             return;
         event.preventDefault();
         closeFlushInProgress = true;
+        closeRemote();
         shellCtl?.markQuitting();
         const finish = async () => {
             try {
@@ -592,7 +932,18 @@ function bootstrapApp() {
     });
     electron_1.app.whenReady().then(async () => {
         electron_1.Menu.setApplicationMenu(null);
-        stateService = new state_1.StateService(electron_1.app.getPath('userData'));
+        const sqliteDir = electron_1.app.isPackaged
+            ? node_path_1.default.join(process.resourcesPath, 'sqlite-runtime')
+            : node_path_1.default.join(electron_1.app.getAppPath(), '.build', 'sqlite-runtime');
+        const sqlite = await (0, sqlite_library_1.initSQLiteRuntime)(sqliteDir).catch((error) => {
+            console.warn('[state] SQLite 运行时无法加载', error instanceof Error ? error.message : String(error));
+            return null;
+        });
+        stateService = new state_1.StateService(electron_1.app.getPath('userData'), sqlite);
+        if (sqlite)
+            playbackCheckpoint = new sqlite_library_1.PlaybackCheckpoint(sqlite, node_path_1.default.join(stateService.dataDir, 'playback.sqlite'));
+        webDav = new webdav_1.WebDavService(stateService.dataDir);
+        privateLibrary = new private_library_1.PrivateLibraryService(stateService.dataDir);
         library = new library_1.LibraryService(electron_1.app.getPath('userData'), {
             onStatusChange: (info) => {
                 if (mainWindow && !mainWindow.isDestroyed()) {
@@ -621,10 +972,24 @@ function bootstrapApp() {
             return response;
         });
         void gateway_1.assertSafeTarget; // 导出引用保留
-        gateway = new gateway_1.Gateway(library);
+        coverCache = new cover_cache_1.CoverCache(stateService.dataDir);
+        gateway = new gateway_1.Gateway(library, {
+            coverCache,
+            resizeCover(bytes, size) {
+                const image = electron_1.nativeImage.createFromBuffer(bytes);
+                if (image.isEmpty())
+                    return null;
+                const { width, height } = image.getSize();
+                if (Math.max(width, height) <= size)
+                    return image.toPNG();
+                const dimensions = width >= height ? { width: size } : { height: size };
+                return image.resize({ ...dimensions, quality: 'better' }).toPNG();
+            },
+        });
         (0, protocol_1.installProtocolHandler)({
             rendererDir: rendererDir(),
-            apiHandler: (req) => gateway.handle(req),
+            apiHandler: (req) => new URL(req.url).pathname.startsWith('/api/private-media/')
+                ? privateLibrary.serve(req) : gateway.handle(req),
         });
         registerIpc();
         mainWindow = createMainWindow();
@@ -652,7 +1017,14 @@ function bootstrapApp() {
                 const runInApp = require(runnerPath);
                 const getWindow = () => mainWindow;
                 setTimeout(() => {
-                    void runInApp({ getWindow, stateService, library, gateway, shellCtl, app: electron_1.app }).catch((e) => {
+                    void runInApp({ getWindow, stateService, library, gateway, shellCtl, app: electron_1.app, coverCache,
+                        startRemoteFixture: async () => {
+                            const address = await startRemote('127.0.0.1', 0);
+                            const identity = JSON.parse(node_fs_1.default.readFileSync(remoteIdentityFile(), 'utf8'));
+                            const certificate = new node_crypto_1.X509Certificate(Buffer.from(identity.cert, 'base64'));
+                            return { address, cert: certificate.toString() };
+                        },
+                    }).catch((e) => {
                         console.error('[E2E fatal]', e);
                         process.exit(99);
                     });

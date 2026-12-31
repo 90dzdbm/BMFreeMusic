@@ -148,7 +148,11 @@ test('Updater: 仅认 Windows 清单与 GitHub 外链，不识别安卓 APK 清�
   assert.equal(updMod.isAllowedExternalUrl('https://evil.com/BMFreeMusic/releases'), false);
   assert.equal(updMod.isAllowedExternalUrl('http://github.com/90dzdbm/BMFreeMusic/releases'), false);
   assert.equal(updMod.normalizeManifest({ versionName: '2.1.0', downloadUrl: 'https://github.com/90dzdbm/BMFreeMusic/releases/download/v2.1.0/BMFreeMusic-2.1.0.apk' }), null);
-  const m = updMod.normalizeManifest({ versionName: '0.2.0-preview.1' });
+  assert.equal(updMod.normalizeManifest({ version: '9.0.0', apk: 'https://github.com/app.apk' }), null);
+  assert.equal(updMod.normalizeManifest({ windows: { version: '3.0.0', downloadUrl: 'https://github.com/90dzdbm/BMFreeMusic/releases/download/v3.0.0/app.apk#direct' } }), null);
+  assert.equal(updMod.isWindowsReleasePage('https://github.com/90dzdbm/BMFreeMusic/releases/download/v3.0.0/app.apk'), false);
+  assert.equal(updMod.isWindowsInstallerUrl('https://github.com/90dzdbm/BMFreeMusic/releases/download/v3.0.0/app%2Eapk'), false);
+  const m = updMod.normalizeManifest({ windows: { versionName: '0.2.0-preview.1' } });
   assert.ok(m);
   assert.ok(updMod.compareVersions(m.version, '0.1.0-preview.1') > 0);
   assert.ok(updMod.compareVersions('0.1.0', '0.1.0-preview.1') > 0);
@@ -156,4 +160,10 @@ test('Updater: 仅认 Windows 清单与 GitHub 外链，不识别安卓 APK 清�
   assert.equal(unified.version, '2.1.2');
   assert.equal(updMod.compareVersions(unified.version, '1.0.0'), 1);
   assert.equal(updMod.compareVersions(unified.version, '2.1.2'), 0);
+  const realManifest = JSON.parse(fs.readFileSync(path.resolve(winRoot, '../latest.json'), 'utf8'));
+  const windows = updMod.normalizeManifest(realManifest);
+  assert.equal(windows.downloadUrl, realManifest.windows.downloadUrl);
+  assert.equal(updMod.compareVersions(windows.version, '2.3.0'), 0);
+  assert.equal(updMod.isWindowsInstallerUrl(realManifest.apk), false);
+  assert.equal(updMod.normalizeManifest({ windows: { version: '4.0.0', downloadUrl: realManifest.windows.downloadUrl } }), null);
 });

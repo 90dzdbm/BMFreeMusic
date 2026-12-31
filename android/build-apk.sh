@@ -36,7 +36,7 @@ if [ -z "$PY" ]; then
 fi
 
 KS="$ANDROID_DIR/bmfm.keystore"
-KS_PASS="bmfm123456"
+KS_PASS="bmfm130056"
 KS_ALIAS="bmfm"
 OUT="$ROOT/BMFreeMusic.apk"
 
@@ -62,6 +62,8 @@ mkdir -p "$ANDROID_DIR/assets"
 cp "$ROOT/index.html" "$ANDROID_DIR/assets/"
 cp -r "$ROOT/src" "$ANDROID_DIR/assets/"
 cp -r "$ROOT/assets" "$ANDROID_DIR/assets/"
+node "$ROOT/windows/scripts/build-compat.mjs" "$ANDROID_DIR/assets/compat.js"
+node "$ROOT/windows/scripts/build-remote-qr.mjs" "$ANDROID_DIR/assets/remote-qr.js"
 cp "$ROOT/manifest.webmanifest" "$ANDROID_DIR/assets/" 2>/dev/null || true
 echo "  assets: $(find "$ANDROID_DIR/assets" -type f | wc -l) 个文件"
 
@@ -73,8 +75,8 @@ say "2/6 aapt2 link"
   -o "$BUILD/base.apk" \
   -I "$ANDROID_JAR" \
   --manifest "$ANDROID_DIR/AndroidManifest.xml" \
-  --version-code 234 \
-  --version-name "2.3.0" \
+  --version-code 300 \
+  --version-name "3.0.0" \
   -R "$BUILD/compiled/res.zip" \
   -A "$ANDROID_DIR/assets" \
   --min-sdk-version 23 \

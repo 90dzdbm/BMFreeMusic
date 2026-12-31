@@ -4,6 +4,8 @@
 
 import { icon } from '../ui/icons.js';
 import { esc } from '../core/util.js';
+import { searchableSourceKeys } from '../api/sources.js';
+import { ALL_LX_SOURCE_IDS } from '../api/lx.js';
 
 export async function render(root) {
   root.innerHTML = `
@@ -44,7 +46,7 @@ export async function render(root) {
 
         <div class="sponsor-page__facts">
           <div class="sponsor-fact">
-            <span class="sponsor-fact__num">9</span>
+            <span class="sponsor-fact__num">${searchableSourceKeys().length + ALL_LX_SOURCE_IDS.length}</span>
             <span class="sponsor-fact__label">个音源</span>
           </div>
           <div class="sponsor-fact">
@@ -61,7 +63,7 @@ export async function render(root) {
 
   root.querySelector('#sponsorBack')?.addEventListener('click', () => {
     if (history.length > 1) history.back();
-    else location.hash = '#/discover';
+    else location.hash = '#/settings';
   });
 
   root.querySelectorAll('[data-qr]').forEach((btn) => {

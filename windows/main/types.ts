@@ -1,4 +1,4 @@
-export const WINDOWS_VERSION = '2.1.2';
+export const WINDOWS_VERSION = '3.0.0';
 export const WINDOWS_PACKAGE_VERSION = WINDOWS_VERSION;
 export const WINDOWS_SCHEME = 'bmfm';
 export const APP_ORIGIN = 'bmfm://app';
@@ -8,7 +8,7 @@ export const STORAGE_HOOK_MARKER = 'desktop';
 export interface DesktopCapabilities {
   platform: 'windows';
   version: string;
-  deskLyrics: false;
+  deskLyrics: true;
   aggregator: false;
   nativeLogin: false;
   nativeApkUpdate: false;
@@ -23,7 +23,7 @@ export interface DesktopCapabilities {
 export const DESKTOP_CAPABILITIES: DesktopCapabilities = {
   platform: 'windows',
   version: WINDOWS_VERSION,
-  deskLyrics: false,
+  deskLyrics: true,
   aggregator: false,
   nativeLogin: false,
   nativeApkUpdate: false,
@@ -132,4 +132,5 @@ export interface StateSnapshot {
   seq: number;
   savedAt: number;
   recoveredFrom?: string;
+  storage?: 'sqlite' | 'read-only';
 }

@@ -17,11 +17,17 @@ const localZipDir = process.env.BMFM_ELECTRON_ZIP_DIR || path.join(here, 'electr
 const electronZipDir = fs.existsSync(localZipDir) ? localZipDir : undefined;
 
 const config: ForgeConfig = {
+  ...(process.env.BMFM_FORGE_OUT_DIR ? { outDir: path.resolve(process.env.BMFM_FORGE_OUT_DIR) } : {}),
   hooks: {
     // 打包后校验 asar 内入口与 preload 都存在，避免忽略规则误漏编译文件导致安装包静默无法启动
     postPackage: async (_forgeConfig, opts) => {
       for (const outDir of opts.outputPaths) {
         const asarPath = path.join(outDir, 'resources', 'app.asar');
+        for (const file of ['sql-wasm.js', 'sql-wasm.wasm', 'LICENSE']) {
+          if (!fs.existsSync(path.join(outDir, 'resources', 'sqlite-runtime', file))) {
+            throw new Error(`[postPackage] 缺少 SQLite 运行时文件 ${file}`);
+          }
+        }
         if (!fs.existsSync(asarPath)) throw new Error(`[postPackage] 缺少 app.asar: ${asarPath}`);
         // eslint-disable-next-line @typescript-eslint/no-require-imports
         const asar = require('@electron/asar') as { listPackage: (p: string) => string[] };
@@ -42,7 +48,7 @@ const config: ForgeConfig = {
     ...(electronZipDir ? { electronZipDir } : {}),
     asar: true,
     icon: packagedIcon,
-    extraResource: [path.join(here, 'app-frontend')],
+    extraResource: [path.join(here, 'app-frontend'), path.join(here, 'sqlite-runtime')],
     // 严格白名单 asar：只放 package.json、编译后的 .build/main、preload；前端走 extraResource。
     ignore: (filePath: string) => {
       if (!filePath) return false;

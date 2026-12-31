@@ -1,0 +1,5 @@
+<resources>
+    <color name="widget_background">#161922</color>
+    <color name="widget_title">#FFFFFF</color>
+    <color name="widget_artist">#CED2DE</color>
+</resources>

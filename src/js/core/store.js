@@ -1,8 +1,14 @@
+import { playbackSourceKey } from './player/source-memory.js';
 /**
  * store.js — 全局状态 + localStorage 持久化 + 轻量事件总线
  */
 
-const STORAGE_KEY = 'bmfm:state:v1';
+import { newQueueEntryId, readQueue } from './storage/queue.js';
+import { androidStorage, desktopStorage, persistSnapshot, readLocalState } from './storage/legacy.js';
+import { useCheckpointRepository } from './storage/checkpoint.js';
+import { openAndroidLibrary } from './storage/android-db.js';
+import { captureLibrary } from './sync/journal.js';
+import { randomId } from './sync/webdav.js';
 
 export const SOURCES = {
   netease: { name: '网易云音乐', short: '网易云', color: '#c20c0c', logo: '网' },
@@ -48,21 +54,27 @@ export const BINDABLE_SOURCES = ALL_SOURCE_KEYS.filter(
 
 const DEFAULT_STATE = {
   version: 1,
+  lastPlaybackSources: {},
   settings: {
     theme: 'system',        // light | dark | system
     accent: 'blue',
     quality: 'standard',    // standard | higher | exhigh | lossless
     volume: 0.8,
+    volumeNormalization: false,
+    crossfadeSeconds: 0,
+    playbackRate: 1,
     muted: false,
     repeat: 'off',          // off | all | one
     shuffle: false,
     enabledSources: ['netease', 'qq', 'kugou', 'kuwo', 'migu', 'bilibili', 'higequ', 'gequbao', 'xiagebao', 'gequhai'],
     autoNext: true,
     searchLimit: 30,
+    virtualSearchResults: true,
     proxyPrefix: '/api',
     apiBases: { netease: '', qq: '', kugou: '', kuwo: '', migu: '', bilibili: '' },
     showLyrics: true,
     animations: true,
+    lowMemoryMode: false,
     // 偏好的音源：非空时搜索与换源都优先走这些平台
     prefSources: ['netease', 'qq', 'kuwo', 'kugou', 'migu'],
     // 洛雪音源（lx-music-source）：原生解析失败时的优先换源链
@@ -85,6 +97,15 @@ const DEFAULT_STATE = {
     npStyle: 'blur',
     // 全屏播放页歌词字号（px）
     npFontSize: 16,
+    npLyricFont: 'system',
+    npLyricWeight: 'normal',
+    npLyricSpacing: 'normal',
+    npLyricAlign: 'auto',
+    npLyricBackground: 'clear',
+    npLyricOriginal: true,
+    npLyricTranslation: true,
+    npLyricRomanization: true,
+    npCoverOnly: false,
     // 桌面歌词开关
     deskLyrics: false,
     deskLyricsColor: '#ffffff',
@@ -92,13 +113,17 @@ const DEFAULT_STATE = {
     deskLyricsDraggable: false,
     // 播放器样式：classic 经典 / minimal 极简
     playerStyle: 'classic',
+    npDynamicBackground: true,
+    npOled: false,
     // 外语歌词自动翻译（Bing）
     translateLyrics: true,
+    lyricOffsets: {},
   },
   accounts: {},
   liked: [],
   playlists: [],
   queue: [],
+  queueEntryIds: [],
   queueIndex: -1,
   recent: [],
   recentSearches: [],
@@ -110,6 +135,7 @@ function deepMerge(base, patch) {
   if (patch && typeof patch === 'object' && !Array.isArray(patch)) {
     const out = Array.isArray(base) ? {} : { ...(base || {}) };
     for (const k of Object.keys(patch)) {
+      if (k === '__proto__') continue;
       out[k] = deepMerge(base ? base[k] : undefined, patch[k]);
     }
     return out;
@@ -122,17 +148,8 @@ function deepMerge(base, patch) {
    · localStorage：网页版与 APK 都可用，按 origin 隔离
    · BMFMAndroid.saveStore：APK 原生 SharedPreferences，origin 变了也不会丢
    -------------------------------------------------------------------------- */
-const NATIVE_BRIDGE = () => {
-  try {
-    const b = window.BMFMAndroid;
-    return (b && typeof b.loadStore === 'function') ? b : null;
-  } catch {
-    return null;
-  }
-};
-
 function readNative() {
-  const bridge = NATIVE_BRIDGE();
+  const bridge = androidStorage();
   if (!bridge) return null;
   try {
     const raw = bridge.loadStore();
@@ -143,18 +160,10 @@ function readNative() {
   }
 }
 
-function readLocal() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-}
-
 function load() {
+  const desktop = desktopStorage();
   const native = readNative();
-  const local = readLocal();
+  const local = readLocalState();
 
   let best = null;
   if (native && local) {
@@ -163,6 +172,7 @@ function load() {
   } else {
     best = native || local;
   }
+  if (desktop) best = desktop.loadSync();
 
   if (!best) return structuredClone(DEFAULT_STATE);
   try {
@@ -189,7 +199,7 @@ function migrate(state) {
       if (SOURCES[k] && !s.enabledSources.includes(k)) s.enabledSources.push(k);
     }
   }
-  return state;
+  return Object.assign(state, readQueue(state));
 }
 
 export class Store {
@@ -197,6 +207,14 @@ export class Store {
     this.state = load();
     this._listeners = new Map();
     this._saveTimer = null;
+    this._saveGeneration = 0;
+    this.dirty = false;
+    this.saveStatus = null;
+    this.browserLibrary = null;
+    this.browserLibraryUnavailable = false;
+    this.androidLibrary = null;
+    this.androidLibraryUnavailable = false;
+    this.lastSaveTimestamp = Number(this.state._savedAt) || 0;
   }
 
   /* ---------- 订阅 ---------- */
@@ -212,13 +230,95 @@ export class Store {
     });
   }
 
+  async prepareBrowserLibrary() {
+    if (!globalThis.indexedDB || desktopStorage() || androidStorage()) return false;
+    try {
+      const { openBrowserLibrary } = await import('./storage/browser-db.js');
+      const library = await openBrowserLibrary();
+      this.browserLibrary = library;
+      let saved = await library.read();
+      const legacy = readLocalState();
+      if (!saved && legacy && this.classifyImport(legacy) === 'backup') {
+        const normalized = this._normalizeFullState(legacy).state;
+        await library.migrate(normalized, legacy);
+        saved = await library.read();
+      }
+      if (!saved && !legacy) {
+        const initial = { ...this.state, _savedAt: Date.now() };
+        await library.save(initial);
+        saved = await library.read();
+      }
+      const normalized = saved && this._normalizeFullState(saved).state;
+      try { await useCheckpointRepository(library); } catch { /* retain the former checkpoint */ }
+      if (normalized) this.state = normalized;
+      return !!saved;
+    } catch {
+      this.browserLibrary?.close();
+      this.browserLibrary = null;
+      this.browserLibraryUnavailable = true;
+      this.dirty = true;
+      this.saveStatus = { status: 'failed', backend: 'indexeddb' };
+      return false;
+    }
+  }
+
+  async prepareAndroidLibrary({ retry = false } = {}) {
+    const bridge = androidStorage();
+    if (typeof bridge?.loadLibrary !== 'function') return false;
+    const library = openAndroidLibrary(bridge);
+    try {
+      let saved = library.read();
+      if (retry && saved) return false;
+      if (!saved) {
+        const copies = library.legacyCopies().filter((copy) => this.classifyImport(copy.state) === 'backup');
+        const source = copies[0];
+        const normalized = this._normalizeFullState(retry ? this.state : (source?.state ?? this.state)).state;
+        normalized._savedAt = retry ? Date.now() : (Number(source?.savedAt || normalized._savedAt) || Date.now());
+        const failed = !library.migrate(normalized, copies);
+        saved = library.read();
+        if (!saved && failed) throw new Error('SQLite migration was rejected');
+        if (!saved) throw new Error('SQLite migration produced no state');
+      }
+      this.state = this._normalizeFullState(saved).state;
+      this.androidLibrary = library;
+      this.androidLibraryUnavailable = false;
+      // The main library remains usable if the optional checkpoint cannot be imported.
+      try { await useCheckpointRepository(library); } catch { /* retain the former checkpoint */ }
+      return true;
+    } catch {
+      this.androidLibraryUnavailable = true;
+      this.dirty = true;
+      this.saveStatus = { status: 'failed', backend: 'sqlite' };
+      return false;
+    }
+  }
+
+  async recoveryCopies() {
+    const desktop = desktopStorage();
+    return desktop ? await desktop.migrationCopies() : this.androidLibrary?.protectionCopies() ?? [];
+  }
+
+  get libraryReadOnly() {
+    return desktopStorage()?.readOnly === true;
+  }
+
+  get localBackups() {
+    return this.androidLibrary || this.browserLibrary || desktopStorage()?.backups;
+  }
+
+  async retrySave() {
+    if (this.androidLibraryUnavailable) await this.prepareAndroidLibrary({ retry: true });
+    return this.flush();
+  }
+
   /* ---------- 原生存储补读 ----------
    * 模块加载时 BMFMAndroid 可能还没注入（取决于 WebView 时机），
    * 所以启动完成后再补一次：谁的时间戳更新就用谁。
    */
   tryRestoreFromNative() {
-    const bridge = NATIVE_BRIDGE();
+    const bridge = androidStorage();
     if (!bridge) return false;
+    if (typeof bridge.loadLibrary === 'function') return false;
 
     const native = readNative();
     if (!native) return false;
@@ -239,36 +339,56 @@ export class Store {
 
   /* ---------- 持久化 ---------- */
   save() {
+    this.dirty = true;
+    this._saveGeneration++;
     clearTimeout(this._saveTimer);
     this._saveTimer = setTimeout(() => this.flush(), 400);
   }
 
   /** 立即落盘：同时写 localStorage 与原生存储 */
-  flush() {
+  flush(state = this.state) {
     clearTimeout(this._saveTimer);
-    this.state._savedAt = Date.now();
-
-    let json;
-    try {
-      json = JSON.stringify(this.state);
-    } catch (e) {
-      console.warn('[store] 序列化失败', e);
-      return;
-    }
-
-    try {
-      localStorage.setItem(STORAGE_KEY, json);
-    } catch (e) {
-      console.warn('[store] localStorage 写入失败（可能超出配额）', e);
-      if (this.state.recent.length > 50) {
-        this.state.recent = this.state.recent.slice(0, 50);
-        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(this.state)); } catch { /* noop */ }
+    const generation = ++this._saveGeneration;
+    this.dirty = true;
+    const savedAt = Math.max(Date.now(), this.lastSaveTimestamp + 1, (Number(state._savedAt) || 0) + 1);
+    this.lastSaveTimestamp = savedAt;
+    const complete = (result) => {
+      if (generation === this._saveGeneration) {
+        this.dirty = result.status !== 'saved';
+        this.saveStatus = result;
+        this.emit('save-status', result);
       }
-    }
-
-    const bridge = NATIVE_BRIDGE();
-    if (bridge) {
-      try { bridge.saveStore(json); } catch { /* noop */ }
+      return result;
+    };
+    try {
+      if (state._sync?.enabled && Array.isArray(state._sync.categories)) {
+        state._sync = captureLibrary(state, state._sync, state._sync.categories);
+      }
+      const json = JSON.stringify({ ...state, _savedAt: savedAt });
+      state._savedAt = savedAt;
+      if (this.androidLibraryUnavailable) {
+        return Promise.resolve(complete({ status: 'failed', backend: 'sqlite' }));
+      }
+      if (this.androidLibrary) {
+        try {
+          this.androidLibrary.save(JSON.parse(json));
+          return Promise.resolve(complete({ status: 'saved', backend: 'sqlite' }));
+        } catch {
+          return Promise.resolve(complete({ status: 'failed', backend: 'sqlite' }));
+        }
+      }
+      if (this.browserLibraryUnavailable) {
+        return Promise.resolve(complete({ status: 'failed', backend: 'indexeddb' }));
+      }
+      if (this.browserLibrary) {
+        return this.browserLibrary.save(JSON.parse(json)).then(
+          () => complete({ status: 'saved', backend: 'indexeddb' }),
+          () => complete({ status: 'failed', backend: 'indexeddb' }),
+        );
+      }
+      return persistSnapshot(json).then(complete, () => complete({ status: 'failed' }));
+    } catch {
+      return Promise.resolve(complete({ status: 'failed' }));
     }
   }
 
@@ -342,7 +462,7 @@ export class Store {
   /* ---------- 本地歌单 ---------- */
   createPlaylist(name, desc = '') {
     const pl = {
-      id: `pl_${Date.now().toString(36)}`,
+      id: `pl_${randomId()}`,
       name: name || '新建歌单',
       desc,
       cover: '',
@@ -383,7 +503,7 @@ export class Store {
       const k = Store.keyOf(t);
       if (existing.has(k)) continue;
       existing.add(k);
-      pl.tracks.push(t);
+      pl.tracks.push({ ...t, syncMemberId: randomId() });
       added++;
     }
     if (!pl.cover && pl.tracks[0]?.cover) pl.cover = pl.tracks[0].cover;
@@ -402,10 +522,23 @@ export class Store {
   }
 
   /* ---------- 最近播放 ---------- */
+  rememberPlaybackSource(track, source) {
+    const key = playbackSourceKey(track);
+    if (!key || !source) return;
+    const saved = this.state.lastPlaybackSources;
+    const previous = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+    if (JSON.stringify(previous[key]) === JSON.stringify(source)) return;
+    this.state.lastPlaybackSources = { ...previous, [key]: source };
+    this.save();
+  }
+
   recordPlay(track) {
     if (!track) return;
     const k = Store.keyOf(track);
-    this.state.recent = [track, ...this.state.recent.filter((t) => Store.keyOf(t) !== k)].slice(0, 100);
+    const event = { ...track, playEventId: randomId(), playedAt: Date.now() };
+    const streamsHistory = this.state._sync?.enabled && this.state._sync.categories?.includes('recent');
+    const history = streamsHistory ? this.state.recent : this.state.recent.filter((t) => Store.keyOf(t) !== k);
+    this.state.recent = [event, ...history].slice(0, 100);
     this.state.stats.plays = (this.state.stats.plays || 0) + 1;
     this.flush();
     this.emit('recent', this.state.recent);
@@ -433,21 +566,22 @@ export class Store {
 
   /* ---------- 队列 ---------- */
   setQueue(tracks, index = 0) {
-    this.state.queue = (Array.isArray(tracks) ? tracks : []).filter((t) => t && typeof t === 'object').slice();
-    const n = this.state.queue.length;
-    this.state.queueIndex = n
-      ? (Number.isInteger(index) ? Math.max(0, Math.min(n - 1, index)) : 0)
-      : -1;
+    const queue = readQueue({ queue: tracks, queueIndex: index });
+    queue.queueEntryIds = queue.queue.map(newQueueEntryId);
+    Object.assign(this.state, queue);
     this.flush();
     this.emit('queue', this.state.queue);
   }
 
   enqueue(tracks, { next = false } = {}) {
-    const list = Array.isArray(tracks) ? tracks : [tracks];
+    const list = readQueue({ queue: Array.isArray(tracks) ? tracks : [tracks] }).queue;
+    const ids = list.map(newQueueEntryId);
     if (next && this.state.queue.length) {
       this.state.queue.splice(this.state.queueIndex + 1, 0, ...list);
+      this.state.queueEntryIds.splice(this.state.queueIndex + 1, 0, ...ids);
     } else {
       this.state.queue.push(...list);
+      this.state.queueEntryIds.push(...ids);
     }
     this.flush();
     this.emit('queue', this.state.queue);
@@ -456,6 +590,7 @@ export class Store {
   removeFromQueue(index) {
     if (index < 0 || index >= this.state.queue.length) return;
     this.state.queue.splice(index, 1);
+    this.state.queueEntryIds.splice(index, 1);
     if (index < this.state.queueIndex) this.state.queueIndex--;
     else if (index === this.state.queueIndex) {
       this.state.queueIndex = Math.min(this.state.queueIndex, this.state.queue.length - 1);
@@ -466,6 +601,7 @@ export class Store {
 
   clearQueue() {
     this.state.queue = [];
+    this.state.queueEntryIds = [];
     this.state.queueIndex = -1;
     this.flush();
     this.emit('queue', this.state.queue);
@@ -473,8 +609,9 @@ export class Store {
 
   /* ---------- 数据导入导出 ---------- */
   exportData() {
+    const { _sync, ...state } = this.state;
     return {
-      ...this.state,
+      ...state,
       exportedAt: new Date().toISOString(),
       app: 'BM Free Music',
     };
@@ -554,13 +691,9 @@ export class Store {
       cur.recentSearches = cur.recentSearches.slice(0, 12);
     }
     if (Array.isArray(data.queue) && !cur.queue.length) {
-      cur.queue = data.queue.filter((t) => t && typeof t === 'object').map((t) => structuredClone(t));
-      cur.queueIndex = Number.isInteger(data.queueIndex)
-        ? Math.max(cur.queue.length ? 0 : -1, Math.min(cur.queue.length - 1, data.queueIndex))
-        : (cur.queue.length ? 0 : -1);
+      Object.assign(cur, readQueue(structuredClone(data)));
     } else if (!cur.queue?.length) {
-      cur.queue = [];
-      cur.queueIndex = -1;
+      Object.assign(cur, readQueue({}));
     }
     if (data.settings && typeof data.settings === 'object' && !Array.isArray(data.settings)) {
       cur.settings = deepMerge(cur.settings, data.settings);
@@ -582,9 +715,11 @@ export class Store {
     const clean = { ...(data && typeof data === 'object' ? data : {}) };
     delete clean.exportedAt;
     delete clean.app;
+    const importedIndex = clean.queueIndex ?? -1;
     const next = migrate(deepMerge(structuredClone(DEFAULT_STATE), structuredClone(clean)));
     const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
     if (!isObj(next.settings)) next.settings = structuredClone(DEFAULT_STATE.settings);
+    if (!isObj(next.settings.lyricOffsets)) next.settings.lyricOffsets = {};
     if (!isObj(next.accounts)) next.accounts = {};
     if (!isObj(next.stats)) next.stats = { ...DEFAULT_STATE.stats };
 
@@ -622,7 +757,8 @@ export class Store {
     const recent = [];
     for (const t of (Array.isArray(next.recent) ? next.recent : [])) {
       if (!isObj(t)) { skipped.recent++; continue; }
-      const k = Store.keyOf(t);
+      const k = typeof t.playEventId === 'string' && t.playEventId.length <= 900
+        ? `event:${t.playEventId}` : Store.keyOf(t);
       if (rKeys.has(k)) { skipped.recent++; continue; }
       rKeys.add(k);
       recent.push(structuredClone(t));
@@ -640,20 +776,7 @@ export class Store {
     }
     next.recentSearches = searches;
 
-    // 队列与当前索引：非数组回退 []；非法索引按有曲目/空队列收敛
-    const q = (Array.isArray(next.queue) ? next.queue : []).filter(isObj).map((t) => structuredClone(t));
-    if (!q.length) {
-      skipped.queueIndexAdjusted = next.queueIndex !== -1;
-      next.queueIndex = -1;
-    } else if (Number.isInteger(next.queueIndex)) {
-      const ci = Math.max(0, Math.min(q.length - 1, next.queueIndex));
-      skipped.queueIndexAdjusted = ci !== next.queueIndex;
-      next.queueIndex = ci;
-    } else {
-      skipped.queueIndexAdjusted = true;
-      next.queueIndex = 0;
-    }
-    next.queue = q;
+    skipped.queueIndexAdjusted = next.queueIndex !== importedIndex;
     return { state: next, skipped };
   }
 
@@ -671,9 +794,43 @@ export class Store {
       err.playlist = data;
       throw err;
     }
-    const counts = this._applyMerge(structuredClone(this.state), data);
+    const base = this.importPreviewBase();
+    const mergeState = structuredClone(this.state);
+    const counts = this._applyMerge(mergeState, data);
     const built = this._normalizeFullState(data);
-    return { kind, counts, mergeState: null, fullState: built.state, fullSkipped: built.skipped };
+    delete built.state._sync;
+    if (this.state._sync) built.state._sync = { ...this.state._sync, enabled: false, needsPreview: true };
+    return { kind, counts, base, mergeState, fullState: built.state, fullSkipped: built.skipped };
+  }
+
+  importPreviewBase() {
+    const { _savedAt, ...content } = this.state;
+    return JSON.stringify(content);
+  }
+
+  async commitImportPreview(info, { merge = true } = {}) {
+    const changed = () => this.importPreviewBase() !== info.base;
+    if (changed()) return { status: 'changed' };
+    if (!merge) this.emit('sync-restore', null);
+    if (!merge && this.localBackups) {
+      const saved = await this.flush();
+      if (saved.status !== 'saved') return saved;
+      if (changed()) return { status: 'changed' };
+      await this.localBackups.createBackup('restore');
+      if (changed()) return { status: 'changed' };
+    }
+    const next = merge ? info.mergeState : info.fullState;
+    const result = await this.flush(next);
+    if (result.status !== 'saved') return result;
+    if (changed()) {
+      await this.flush();
+      return { status: 'changed' };
+    }
+    this.state = next;
+    this.emit('imported', next);
+    this.emit('playlists', next.playlists);
+    this.emit('liked', next.liked);
+    return result;
   }
 
   importData(data, { merge = true } = {}) {
@@ -692,6 +849,9 @@ export class Store {
     if (!merge) {
       // 完整恢复：先在临时对象上验证并规范化，全部成功后才替换 state
       const built = this._normalizeFullState(data);
+      delete built.state._sync;
+      if (this.state._sync) built.state._sync = { ...this.state._sync, enabled: false, needsPreview: true };
+      this.emit('sync-restore', null);
       this.state = built.state;
     } else {
       this._applyMerge(this.state, data);
@@ -703,14 +863,28 @@ export class Store {
     return this.state;
   }
 
+  async commitSyncLibrary(state, journal) {
+    const prior = this.state;
+    const next = { ...state, _sync: journal };
+    this.state = next;
+    const write = this.flush();
+    const generation = this._saveGeneration;
+    const result = await write;
+    if (result.status !== 'saved') {
+      if (this.state === next && generation === this._saveGeneration) this.state = prior;
+      return false;
+    }
+    for (const key of ['playlists', 'liked', 'recent', 'settings']) {
+      if (prior[key] !== this.state[key]) this.emit(key, this.state[key]);
+    }
+    this.emit('sync', this.state._sync);
+    return true;
+  }
+
   resetAll() {
     this.state = structuredClone(DEFAULT_STATE);
-    this.flush();
-    const bridge = NATIVE_BRIDGE();
-    if (bridge?.clearStore) {
-      try { bridge.clearStore(); } catch { /* noop */ }
-    }
     this.emit('reset', this.state);
+    return this.flush();
   }
 }
 

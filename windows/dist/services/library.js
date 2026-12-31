@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.LibraryService = exports.AUDIO_EXTS = void 0;
+exports.LibraryService = exports.AUDIO_EXTS = exports.DOWNLOAD_TEMP_FILE_LIMIT = void 0;
 exports.sanitizeAudioFilename = sanitizeAudioFilename;
 exports.isPureAudioFilename = isPureAudioFilename;
 exports.fileIdForResolvedPath = fileIdForResolvedPath;
@@ -13,6 +13,7 @@ const node_crypto_1 = __importDefault(require("node:crypto"));
 const node_os_1 = __importDefault(require("node:os"));
 const node_stream_1 = require("node:stream");
 const state_1 = require("./state");
+exports.DOWNLOAD_TEMP_FILE_LIMIT = 1024 * 1024 * 1024;
 exports.AUDIO_EXTS = new Set(['.mp3', '.flac', '.m4a', '.aac', '.wav', '.ogg', '.oga', '.opus', '.ape', '.wma']);
 function sanitizeAudioFilename(raw) {
     let name = String(raw || 'audio')
@@ -289,6 +290,24 @@ class LibraryService {
         }
         return { existing, files };
     }
+    async localContentId(fileId) {
+        const initial = this.describeLocalFile(fileId, null);
+        if (!initial.ok)
+            return null;
+        try {
+            const hash = node_crypto_1.default.createHash('sha256');
+            for await (const chunk of node_fs_1.default.createReadStream(initial.filePath))
+                hash.update(chunk);
+            const current = this.describeLocalFile(fileId, null);
+            if (!current.ok || current.filePath !== initial.filePath || current.size !== initial.size
+                || current.mtimeMs !== initial.mtimeMs)
+                return null;
+            return `sha256:${hash.digest('hex')}`;
+        }
+        catch {
+            return null;
+        }
+    }
     getFilePathById(id) {
         const rec = this.files.get(id);
         return rec ? rec.path : null;
@@ -404,8 +423,12 @@ class LibraryService {
         const dir = this.getMusicDir();
         const filename = sanitizeAudioFilename(req.filename || `${req.meta?.artist || ''} - ${req.meta?.name || 'audio'}.mp3`);
         const destPath = this.uniqueDestination(dir, filename);
+        const staging = node_path_1.default.join(dir, '.bmfm-downloads');
+        node_fs_1.default.mkdirSync(staging, { recursive: true });
+        if (!node_fs_1.default.lstatSync(staging).isDirectory())
+            throw new Error('下载临时目录无效');
+        const partPath = node_path_1.default.join(staging, `${taskId}.part`);
         this.reservedPaths.add(destPath.toLowerCase());
-        const partPath = `${destPath}.part`;
         const info = {
             id: taskId,
             taskId,
@@ -497,6 +520,10 @@ class LibraryService {
             }
             const total = Number(res.headers.get('content-length') || 0);
             info.total = Number.isFinite(total) && total > 0 ? total : 0;
+            if (info.total > exports.DOWNLOAD_TEMP_FILE_LIMIT) {
+                await res.body.cancel().catch(() => { });
+                throw new Error('单个下载超过 1 GiB 临时文件上限');
+            }
             // 若旧 .part 意外残留先清掉（本任务路径已预留，不可能是别的任务在用）
             if (node_fs_1.default.existsSync(partPath))
                 node_fs_1.default.unlinkSync(partPath);
@@ -517,6 +544,9 @@ class LibraryService {
                     throw writerErrors[0];
                 const buf = chunk;
                 received += buf.byteLength;
+                if (received > exports.DOWNLOAD_TEMP_FILE_LIMIT) {
+                    throw new Error('单个下载超过 1 GiB 临时文件上限');
+                }
                 await writeStreamChunk(writer, buf);
                 info.received = received;
                 const now = Date.now();
@@ -580,16 +610,15 @@ class LibraryService {
             this.notify(info);
         }
         catch (err) {
-            if (writer) {
-                try {
-                    writer.destroy();
-                }
-                catch {
-                    /* noop */
-                }
+            if (writer && !writer.closed) {
+                const closingWriter = writer;
+                await new Promise((resolve) => {
+                    closingWriter.once('close', resolve);
+                    closingWriter.destroy();
+                });
             }
-            this.active.delete(info.taskId);
             await failOrCancel(err);
+            this.active.delete(info.taskId);
         }
     }
     getDownloadStatus(taskId) {
@@ -621,26 +650,31 @@ class LibraryService {
         }
         await Promise.all(pending);
     }
-    /** 启动时清理因异常退出遗留的孤立 .part 文件（只清理超过 1 小时的） */
-    cleanOrphanPartFiles() {
-        let removed = 0;
-        try {
-            const dir = this.getMusicDir();
-            for (const name of node_fs_1.default.readdirSync(dir)) {
-                if (!name.toLowerCase().endsWith('.part'))
-                    continue;
-                const p = node_path_1.default.join(dir, name);
-                const st = node_fs_1.default.statSync(p);
-                if (Date.now() - st.mtimeMs > 3600_000) {
-                    node_fs_1.default.unlinkSync(p);
-                    removed++;
-                }
-            }
+    inactiveDownloadParts() {
+        const directory = node_path_1.default.join(this.getMusicDir(), '.bmfm-downloads');
+        if (!node_fs_1.default.existsSync(directory) || !node_fs_1.default.lstatSync(directory).isDirectory())
+            return [];
+        const active = new Set([...this.active.values()].map((download) => download.partPath.toLowerCase()));
+        const entries = [];
+        for (const entry of node_fs_1.default.readdirSync(directory, { withFileTypes: true })) {
+            if (!entry.isFile() || !/^dl_[a-z0-9]+_[a-f0-9]{10}\.part$/.test(entry.name))
+                continue;
+            const file = node_path_1.default.join(directory, entry.name);
+            if (active.has(file.toLowerCase()))
+                continue;
+            const stat = node_fs_1.default.lstatSync(file);
+            if (stat.isFile())
+                entries.push({ file, bytes: stat.size });
         }
-        catch {
-            /* noop */
-        }
-        return removed;
+        return entries;
+    }
+    downloadTempUsage() {
+        return this.inactiveDownloadParts().reduce((sum, entry) => sum + entry.bytes, 0);
+    }
+    clearDownloadTemp() {
+        for (const { file } of this.inactiveDownloadParts())
+            node_fs_1.default.unlinkSync(file);
+        return this.downloadTempUsage();
     }
 }
 exports.LibraryService = LibraryService;

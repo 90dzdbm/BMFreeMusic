@@ -1,3 +1,5 @@
+import { matchesSourceTrack, matchingDuration } from '../core/source-match.js';
+import { playbackSource, playbackSourceKey, samePlaybackSource } from '../core/player/source-memory.js';
 /**
  * sources.js — 各音乐平台的适配层
  *
@@ -18,7 +20,11 @@
 import { proxyJSON, proxyFetch, streamUrl, imgUrl, looseJSON, localAPI } from './gateway.js';
 import { store, SOURCES, AGG_SOURCE_KEYS } from '../core/store.js';
 import { similarity, normalize, pMap, stripHTML } from '../core/util.js';
+import { createSharedRequests } from '../core/shared-requests.js';
+import { cachedLyric, cacheLyric, lyricCacheGeneration } from '../core/lyrics/cache.js';
+import { isPrivateTrack, resolvePrivateTrack } from '../platform/private-library.js';
 import { baseName, toSimplified } from '../core/ranking.js';
+import { isWindowsDesktop, WIN_UNSUPPORTED_SOURCE_KEYS } from '../platform/detect.js';
 import { kuwoCarUrl, resolveByAnyEnabledLx, resolveByLx, getEnabledLxIds } from './lx.js';
 
 /* ==========================================================================
@@ -88,10 +94,11 @@ function neTrack(s) {
 }
 
 export const netease = {
-  async search(kw, { limit = 30, page = 1 } = {}) {
+  async search(kw, { limit = 30, page = 1, signal } = {}) {
     const offset = (page - 1) * limit;
     const body = `s=${encodeURIComponent(kw)}&type=1&limit=${limit}&offset=${offset}&total=true`;
     const data = await proxyJSON('https://music.163.com/api/cloudsearch/pc', {
+      signal,
       method: 'POST',
       body,
       referer: NETEASE_REF,
@@ -143,13 +150,14 @@ export const netease = {
     };
   },
 
-  async resolve(track, { quality = 'standard' } = {}) {
+  async resolve(track, { quality = 'standard', signal } = {}) {
     const levelMap = { standard: 'standard', higher: 'higher', exhigh: 'exhigh', lossless: 'lossless' };
     const level = levelMap[quality] || 'standard';
     try {
       const data = await proxyJSON(
         `https://music.163.com/api/song/enhance/player/url/v1?ids=[${track.id}]&level=${level}&encodeType=flac`,
         {
+          signal,
           method: 'POST',
           body: `ids=[${track.id}]&level=${level}&encodeType=flac`,
           referer: NETEASE_REF,
@@ -164,6 +172,7 @@ export const netease = {
     // 青桔解析（第三方，用网易 id 换直链）：enhance 拿不到时先试它，能拿到完整音频
     try {
       const qj = await proxyJSON('https://metings.qjqq.cn/Song_V1', {
+        signal,
         method: 'POST',
         body: `url=${encodeURIComponent(track.id)}&level=${level === 'standard' ? 'exhigh' : level}&type=json`,
         referer: 'https://metings.qjqq.cn/',
@@ -235,7 +244,7 @@ function qqCookie() {
 }
 
 export const qq = {
-  async search(kw, { limit = 30, page = 1 } = {}) {
+  async search(kw, { limit = 30, page = 1, signal } = {}) {
     // u.y.qq.com 的 musicu.fcg 在无登录态时经常返回空列表；
     // search_for_qq_cp 是手机 QQ 的搜索接口，匿名也能稳定出结果（返回字段为 songmid/songname/singer/interval）。
     const params = new URLSearchParams({
@@ -245,7 +254,7 @@ export const qq = {
       perpage: String(limit), n: String(limit), p: String(page), remoteplace: 'txt.mqq.all',
     });
     const url = `https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?${params.toString()}`;
-    const data = await proxyJSON(url, { referer: QQ_REF, cookie: qqCookie(), headers: { 'user-agent': QQ_UA } });
+    const data = await proxyJSON(url, { signal, referer: QQ_REF, cookie: qqCookie(), headers: { 'user-agent': QQ_UA } });
     const list = data?.data?.song?.list || [];
     return list.map(qqTrack).filter((t) => t.id);
   },
@@ -272,7 +281,7 @@ export const qq = {
     };
   },
 
-  async resolve(track) {
+  async resolve(track, { signal } = {}) {
     const mid = track.extra?.songmid || track.id;
     const payload = {
       req_0: {
@@ -290,7 +299,7 @@ export const qq = {
       comm: { uin: 0, format: 'json', ct: 24, cv: 0 },
     };
     const url = `https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&data=${encodeURIComponent(JSON.stringify(payload))}`;
-    const data = await proxyJSON(url, { referer: QQ_REF, cookie: qqCookie(), headers: { 'user-agent': QQ_UA } });
+    const data = await proxyJSON(url, { signal, referer: QQ_REF, cookie: qqCookie(), headers: { 'user-agent': QQ_UA } });
     const info = data?.req_0?.data?.midurlinfo?.[0];
     const purl = info?.purl;
     if (!purl) throw new Error('QQ 音乐未返回播放地址（付费或版权受限曲目）');
@@ -331,10 +340,10 @@ function kgTrack(s) {
 }
 
 export const kugou = {
-  async search(kw, { limit = 30, page = 1 } = {}) {
+  async search(kw, { limit = 30, page = 1, signal } = {}) {
     // mobilecdn.kugou.com 的 HTTPS 端点在部分网络下握手失败，统一走 HTTP
     const url = `http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(kw)}&page=${page}&pagesize=${limit}&showtype=1`;
-    const data = await proxyJSON(url, { referer: KG_REF, headers: { 'user-agent': KG_UA } });
+    const data = await proxyJSON(url, { signal, referer: KG_REF, headers: { 'user-agent': KG_UA } });
     const info = data?.data?.info || [];
     return info.map(kgTrack).filter((t) => t.id);
   },
@@ -356,10 +365,11 @@ export const kugou = {
     };
   },
 
-  async resolve(track) {
+  async resolve(track, { signal } = {}) {
     const hash = track.extra?.hash || track.id;
     // 移动端接口无需 cookie，且比 www.kugou.com/yy/index.php 稳定得多
     const data = await proxyJSON(`https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=${hash}`, {
+      signal,
       referer: 'https://m.kugou.com/',
       headers: { 'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148' },
     });
@@ -419,9 +429,9 @@ function kwTrack(s) {
 }
 
 export const kuwo = {
-  async search(kw, { limit = 30, page = 1 } = {}) {
+  async search(kw, { limit = 30, page = 1, signal } = {}) {
     const url = `http://search.kuwo.cn/r.s?all=${encodeURIComponent(kw)}&ft=music&itemset=web_2013&client=kt&pn=${page - 1}&rn=${limit}&rformat=json&encoding=utf8`;
-    const r = await proxyFetch(url, { referer: KW_REF, headers: { 'user-agent': KW_UA } });
+    const r = await proxyFetch(url, { signal, referer: KW_REF, headers: { 'user-agent': KW_UA } });
     const data = looseJSON(r.text);
     const list = data?.abslist || [];
     return list.map(kwTrack).filter((t) => t.id);
@@ -445,12 +455,13 @@ export const kuwo = {
     };
   },
 
-  async resolve(track) {
+  async resolve(track, { signal } = {}) {
     const rid = track.extra?.rid || track.id;
     // 优先走酷我车机签名接口（速度快、返回完整版 128k/320k，且自带时长校验过滤提示音）
     const q = store.settings.quality;
     const brs = (q === 'exhigh' || q === 'lossless' || q === 'higher') ? ['320kmp3', '128kmp3'] : ['128kmp3'];
     for (const br of brs) {
+      if (signal?.aborted) throw new DOMException('请求已取消', 'AbortError');
       try {
         const res = await kuwoCarUrl(rid, br);
         if (res?.url) return res;
@@ -458,7 +469,7 @@ export const kuwo = {
     }
     // 最后兜底：旧 anti.s 接口（部分曲目只给片段，交由上层时长检测判断）
     const url = `https://antiserver.kuwo.cn/anti.s?type=convert_url&format=mp3&response=url&rid=MUSIC_${rid}`;
-    const r = await proxyFetch(url, { referer: KW_REF, headers: { 'user-agent': KW_UA } });
+    const r = await proxyFetch(url, { signal, referer: KW_REF, headers: { 'user-agent': KW_UA } });
     const play = (r.text || '').trim();
     if (!play.startsWith('http')) throw new Error('酷我未返回可用播放地址');
     return { url: streamUrl(play, KW_REF), rawUrl: play };
@@ -496,11 +507,12 @@ function miguCover(s) {
 }
 
 export const migu = {
-  async search(kw, { limit = 30, page = 1 } = {}) {
+  async search(kw, { limit = 30, page = 1, signal } = {}) {
     const sw = encodeURIComponent('{"song":1,"album":0,"singer":0,"tag":0,"playlist":0}');
     // channel 参数缺失时接口会返回空结果，必须带上
     const url = `https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/search_all.do?isCorrect=1&text=${encodeURIComponent(kw)}&pageNo=${page}&pageSize=${limit}&channel=014000D&searchSwitch=${sw}`;
     const data = await proxyJSON(url, {
+      signal,
       referer: 'https://music.migu.cn/',
       headers: { 'user-agent': MG_UA, channel: '014000D' },
     });
@@ -538,16 +550,18 @@ export const migu = {
     };
   },
 
-  async resolve(track) {
+  async resolve(track, { signal } = {}) {
     const copyrightId = track.extra?.copyrightId || '';
     const contentId = track.extra?.contentId || track.id || '';
     if (!copyrightId || !contentId) throw new Error('咪咕曲目缺少版权信息');
     // MIGUM3.0 的 listen 接口匿名即可拿到 PQ/LQ/HQ/SQ 的试听或完整地址，逐个音质降级尝试
     for (const tf of ['SQ', 'HQ', 'PQ', 'LQ']) {
+      if (signal?.aborted) throw new DOMException('请求已取消', 'AbortError');
       try {
         const url = 'https://app.c.nf.migu.cn/MIGUM3.0/strategy/pc/listen/v1.0?scene=&netType=01&resourceType=2'
           + `&copyrightId=${encodeURIComponent(copyrightId)}&contentId=${encodeURIComponent(contentId)}&toneFlag=${tf}`;
         const data = await proxyJSON(url, {
+          signal,
           referer: 'https://music.migu.cn/',
           headers: { 'user-agent': MG_UA, channel: '0146951', uid: '1234' },
         });
@@ -689,9 +703,10 @@ function biliTrack(v) {
 }
 
 export const bilibili = {
-  async search(kw, { limit = 30, page = 1 } = {}) {
+  async search(kw, { limit = 30, page = 1, signal } = {}) {
     const url = `https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=${encodeURIComponent(kw)}&page=${page}&page_size=${Math.min(limit, 50)}`;
     const data = await proxyJSON(url, {
+      signal,
       referer: 'https://search.bilibili.com/',
       cookie: BILI_COOKIE(),
       headers: { 'user-agent': BILI_UA },
@@ -754,9 +769,10 @@ export const bilibili = {
     };
   },
 
-  async resolve(track) {
+  async resolve(track, { signal } = {}) {
     const bvid = track.extra?.bvid || track.id;
     const view = await proxyJSON(`https://api.bilibili.com/x/web-interface/view?bvid=${bvid}`, {
+      signal,
       referer: 'https://www.bilibili.com/',
       cookie: BILI_COOKIE(),
       headers: { 'user-agent': BILI_UA },
@@ -766,7 +782,7 @@ export const bilibili = {
 
     const play = await proxyJSON(
       `https://api.bilibili.com/x/player/playurl?bvid=${bvid}&cid=${cid}&fnval=16&fnver=0&fourk=1`,
-      { referer: `https://www.bilibili.com/video/${bvid}`, cookie: BILI_COOKIE(), headers: { 'user-agent': BILI_UA } },
+      { signal, referer: `https://www.bilibili.com/video/${bvid}`, cookie: BILI_COOKIE(), headers: { 'user-agent': BILI_UA } },
     );
     const dash = play?.data?.dash;
     let raw = '';
@@ -858,8 +874,9 @@ function parseHigequPlayer(html) {
 }
 
 export const higequ = {
-  async search(kw, { limit = 30, page = 1 } = {}) {
+  async search(kw, { limit = 30, page = 1, signal } = {}) {
     const r = await proxyFetch(`https://higequ.com/s/${encodeURIComponent(kw)}/${page}/`, {
+      signal,
       referer: HIGEQU_REF,
       headers: { 'user-agent': HIGEQU_UA },
       timeout: 12000,
@@ -867,9 +884,10 @@ export const higequ = {
     return parseHigequSearch(r.text).slice(0, limit);
   },
 
-  async resolve(track) {
+  async resolve(track, { signal } = {}) {
     const rid = track.extra?.rid || track.id;
     const r = await proxyFetch(`https://higequ.com/player/${encodeURIComponent(rid)}/`, {
+      signal,
       referer: HIGEQU_REF,
       headers: { 'user-agent': HIGEQU_UA },
       timeout: 12000,
@@ -897,8 +915,8 @@ export const higequ = {
    ========================================================================== */
 function aggregatorSource(key) {
   return {
-    async search(kw, { limit = 30 } = {}) {
-      const data = await localAPI('/aggr/search', { site: key, kw, limit }, 22000);
+    async search(kw, { limit = 30, signal } = {}) {
+      const data = await localAPI('/aggr/search', { site: key, kw, limit }, 22000, signal);
       if (!data?.ok) throw new Error(data?.error || '聚合站搜索失败');
       return (data.list || []).map((s) => makeTrack(key, {
         id: s.id,
@@ -914,8 +932,8 @@ function aggregatorSource(key) {
       throw new Error(`${SOURCES[key].name} 不支持歌单读取`);
     },
 
-    async resolve(track) {
-      const data = await localAPI('/aggr/play', { site: key, id: track.id }, 28000);
+    async resolve(track, { signal } = {}) {
+      const data = await localAPI('/aggr/play', { site: key, id: track.id }, 28000, signal);
       if (!data?.ok || !data.url) throw new Error(data?.error || '取址失败');
       return {
         url: streamUrl(data.url, ''),
@@ -943,11 +961,19 @@ export const SOURCE_IMPL = {
   gequbao, xiagebao, gequhai,
 };
 
+export function searchableSourceKeys(keys = Object.keys(SOURCE_IMPL)) {
+  const windows = isWindowsDesktop();
+  return [...new Set(keys)].filter((source) =>
+    typeof SOURCE_IMPL[source]?.search === 'function' &&
+    (!windows || !WIN_UNSUPPORTED_SOURCE_KEYS.includes(source)));
+}
+
 /** 并行搜索多个音源，失败静默跳过 */
 export async function searchAll(keyword, opts = {}) {
   const kw = String(keyword || '').trim();
-  if (!kw) return [];
-  const enabled = opts.sources || store.settings.enabledSources || Object.keys(SOURCE_IMPL);
+  const { signal } = opts;
+  if (!kw || signal?.aborted) return [];
+  const enabled = searchableSourceKeys(opts.sources || store.settings.enabledSources);
   const limit = opts.limit || store.settings.searchLimit || 30;
   const page = opts.page || 1;
 
@@ -962,15 +988,18 @@ export async function searchAll(keyword, opts = {}) {
 
   const results = await pMap(ordered, async (src) => {
     const impl = SOURCE_IMPL[src];
-    if (!impl) return [];
+    if (!impl || signal?.aborted) return [];
     try {
-      const list = await impl.search(kw, { limit, page });
+      const list = await searchOne(src, kw, { limit, page, signal });
+      if (signal?.aborted) return [];
       return list.map((t) => ({ ...t, source: src }));
     } catch (e) {
-      console.warn(`[search] ${SOURCES[src]?.name || src} 失败：`, e.message);
+      if (!signal?.aborted) console.warn(`[search] ${SOURCES[src]?.name || src} 失败：`, e.message);
       return [];
     }
   }, 4);
+
+  if (signal?.aborted) return [];
 
   // 交错合并，让各平台结果都有露面机会
   const buckets = results.map((r) => (r && !r.__error ? r : []));
@@ -983,10 +1012,23 @@ export async function searchAll(keyword, opts = {}) {
 }
 
 /** 单源搜索 */
-export async function searchOne(source, keyword, opts = {}) {
+const metadataRequests = createSharedRequests();
+const accountIds = new WeakMap();
+let nextAccountId = 0;
+
+export async function searchOne(source, keyword, { limit = 30, page = 1, signal } = {}) {
   const impl = SOURCE_IMPL[source];
   if (!impl) throw new Error(`未知音源 ${source}`);
-  return impl.search(keyword, opts);
+  const account = store.getAccount(source);
+  let accountId = 0;
+  if (account && typeof account === 'object') {
+    if (!accountIds.has(account)) accountIds.set(account, ++nextAccountId);
+    accountId = accountIds.get(account);
+  }
+  const key = JSON.stringify([source, keyword, limit, page, accountId, store.settings.proxyPrefix]);
+  const list = await metadataRequests(key, (sharedSignal) =>
+    impl.search(keyword, { limit, page, signal: sharedSignal }), signal);
+  return list.map((track) => ({ ...track, extra: { ...track.extra } }));
 }
 
 /** 取歌单详情 */
@@ -1016,9 +1058,9 @@ export async function getPlaylist(source, id) {
 
 /**
  * 在聚合站里找可播放的转存版本
- * 这是「付费歌曲听不了自动切换」的第一道防线：聚合站手里有完整音频。
  */
-export async function findAggregatorMatch(track) {
+export async function findAggregatorMatch(track, { signal } = {}) {
+  if (isWindowsDesktop()) return null;
   const enabled = store.settings.enabledSources || [];
   const sites = AGG_SOURCE_KEYS.filter((k) => enabled.includes(k) && SOURCE_IMPL[k]);
   if (!sites.length) return null;
@@ -1029,9 +1071,9 @@ export async function findAggregatorMatch(track) {
 
   for (const site of sites) {
     try {
-      const list = await SOURCE_IMPL[site].search(query, { limit: 10 });
+      const list = await SOURCE_IMPL[site].search(query, { limit: 10, signal });
       for (const cand of list) {
-        if (!durationCompatible(cand, track)) continue;
+        if (!matchesSourceTrack(cand, track)) continue;
         const score = similarity(cand.name, track.name) * 0.65 +
                       similarity(cand.artist, track.artist) * 0.35;
         if (score > bestScore) { bestScore = score; best = cand; }
@@ -1043,10 +1085,12 @@ export async function findAggregatorMatch(track) {
 }
 
 /** 拉两个字节确认这个地址真的是音频（有些源会返回 200 + HTML 错误页） */
-export async function quickAudioCheck(url, timeout = 9000) {
-  if (!url) return false;
+export async function quickAudioCheck(url, timeout = 9000, signal) {
+  if (!url || signal?.aborted) return false;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeout);
+  const stop = () => ctrl.abort();
+  signal?.addEventListener('abort', stop, { once: true });
+  const timer = setTimeout(stop, timeout);
   try {
     const r = await fetch(url, {
       method: 'GET',
@@ -1063,6 +1107,7 @@ export async function quickAudioCheck(url, timeout = 9000) {
     return false;
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
   }
 }
 
@@ -1074,8 +1119,8 @@ export async function quickAudioCheck(url, timeout = 9000) {
 const probeCache = new Map();
 
 /** 用离屏 <audio> 读取真实时长（毫秒）。读不到返回 0（按未知处理，不拦播放） */
-export function probeDurationMs(url, timeout = 9000) {
-  if (!url || typeof Audio === 'undefined') return Promise.resolve(0);
+export function probeDurationMs(url, timeout = 9000, signal) {
+  if (!url || signal?.aborted || typeof Audio === 'undefined') return Promise.resolve(0);
   if (probeCache.has(url)) return Promise.resolve(probeCache.get(url));
   return new Promise((resolve) => {
     let done = false;
@@ -1084,14 +1129,17 @@ export function probeDurationMs(url, timeout = 9000) {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
       a.onloadedmetadata = null;
       a.ondurationchange = null;
       a.onerror = null;
       try { a.removeAttribute('src'); a.load(); } catch { /* noop */ }
-      probeCache.set(url, ms);
+      if (ms > 0) probeCache.set(url, ms);
       resolve(ms);
     };
-    const timer = setTimeout(() => finish(0), timeout);
+    const stop = () => finish(0);
+    const timer = setTimeout(stop, timeout);
+    signal?.addEventListener('abort', stop, { once: true });
     a.preload = 'metadata';
     a.muted = true;
     // 部分 fMP4 音频（如 B 站 m4s）元数据不带总时长，先报 Infinity，seek 后浏览器才能算出真实时长
@@ -1134,30 +1182,72 @@ export function classifyDuration(actualMs, expectedMs = 0) {
   return { ok: false, trial: true, reason: `音频过短（${actualSec} 秒，疑似试听片段）` };
 }
 
-/** 解析播放地址：原源 → 聚合站 → 其它音源，逐级降级（换源结果都会先验一次，试听片段会被跳过） */
+/** 解析播放地址：原源 → B 站 → 洛雪 → 其它音源（换源结果都会先验一次，试听片段会被跳过） */
+const directTrackRequests = createSharedRequests();
+
+export function resolveDirectTrack(track, { quality = store.settings.quality || 'standard', signal } = {}) {
+  const impl = SOURCE_IMPL[track.source];
+  if (!impl?.resolve) return Promise.reject(new Error('曲目来源不支持直接解析'));
+  const extra = track.extra || {};
+  const key = JSON.stringify([
+    track.source, track.id, track.variant, quality,
+    extra.songmid, extra.hash, extra.rid, extra.copyrightId, extra.contentId, extra.bvid,
+    track.source === 'netease' ? neCookie() : track.source === 'qq' ? qqCookie()
+      : track.source === 'bilibili' ? BILI_COOKIE() : '',
+  ]);
+  return directTrackRequests(key, (sharedSignal) =>
+    impl.resolve(track, { quality, signal: sharedSignal }), signal)
+    .then((result) => result && { ...result });
+}
+
 export async function resolveTrack(track, opts = {}) {
+  if (track.source === 'local' && track.extra?.androidUri && globalThis.window?.BMFMAndroid) {
+    const url = `/api/device-audio?uri=${encodeURIComponent(track.extra.androidUri)}`;
+    return { url, rawUrl: url, isLocal: true };
+  }
+  const localEndpoint = `${store.settings.proxyPrefix || '/api'}/local`;
+  if (isWindowsDesktop() && track.source === 'local' && track.extra?.localFileId) {
+    const url = `${localEndpoint}?id=${encodeURIComponent(track.extra.localFileId)}`;
+    return { url, rawUrl: url, isLocal: true };
+  }
   if (track.source === 'local' && track.extra?.blobUrl) {
     return { url: track.extra.blobUrl, rawUrl: track.extra.blobUrl };
   }
 
   // 下载过的曲目优先走本地文件，不走网络。
   // 文件被删或路径失效时才回落到在线音源。
-  const localHit = (store.settings.downloads || []).find((d) => d.key === track.key && d.file);
+  const localHit = (store.settings.downloads || []).find((d) =>
+    d.key === track.key && (d.file || (isWindowsDesktop() && d.fileId)));
   if (localHit) {
-    const localUrl = `${store.settings.proxyPrefix || '/api'}/local?f=${encodeURIComponent(localHit.file)}`;
+    const localUrl = isWindowsDesktop() && localHit.fileId
+      ? `${localEndpoint}?id=${encodeURIComponent(localHit.fileId)}`
+      : `${localEndpoint}?f=${encodeURIComponent(localHit.file)}`;
     try {
       if (await quickAudioCheck(localUrl, 5000)) {
         return { url: localUrl, rawUrl: localUrl, isLocal: true };
       }
     } catch { /* 落回在线 */ }
   }
-  // 自动预检已验证过的播放地址（4 分钟内有效）直接复用，点开即播、无需重新解析。
-  // 用户显式指定洛雪来源时不走预检缓存。
-  const lxPref = opts.lx || track._lxId || '';
-  if (!lxPref && track.extra?.preResolved?.url && Date.now() - track.extra.preResolved.at < 4 * 60 * 1000) {
-    const pr = track.extra.preResolved;
-    return { url: pr.url, rawUrl: pr.rawUrl || pr.url, viaLx: pr.viaLx || '', prechecked: true };
+  if (opts.offlineOnly) throw new Error('本地音频不可用');
+  if (isPrivateTrack(track)) {
+    try {
+      return await resolvePrivateTrack(track, opts);
+    } catch (error) {
+      if (error.code === 'PRIVATE_SERVER_MISSING') throw new Error('曲目所属私人服务器未配置或已移除');
+      if (error.code === 'AUTH' || error.code === 'FORBIDDEN') throw new Error('私人服务器授权失效，请重新连接');
+      throw new Error('无法连接曲目所属私人服务器');
+    }
   }
+  const lxPref = opts.lx || track._lxId || '';
+  const pr = track.extra?.preResolved;
+  const cached = !lxPref && !opts.manualSource && pr?.url && Date.now() - pr.at < 4 * 60 * 1000
+    ? { url: pr.url, rawUrl: pr.rawUrl || pr.url, viaLx: pr.viaLx || '', playbackSource: pr.playbackSource, prechecked: true }
+    : null;
+  const remembered = !opts.skipOriginal && !lxPref && !opts.manualSource && !opts.failedSource
+    ? store.state.lastPlaybackSources?.[playbackSourceKey(track)] : null;
+  const sameSource = (candidate, rememberedSource) => samePlaybackSource(playbackSource(track, candidate), rememberedSource);
+  const canReuse = cached && !sameSource(cached, opts.failedSource);
+  if (!opts.skipOriginal && canReuse && (!remembered || sameSource(cached, remembered))) return cached;
 
   const impl = SOURCE_IMPL[track.source];
   if (!impl) throw new Error(`未知音源 ${track.source}`);
@@ -1171,10 +1261,16 @@ export async function resolveTrack(track, opts = {}) {
    * 校验一个候选地址：先确认是音频，再探真实时长判断是否完整。
    * 完整 → 返回结果；试听/太短 → 记到 trialCandidate 并返回 null，让调用方继续换源。
    */
-  const evaluate = async (res, matched, expectedMs) => {
+  const evaluate = async (res, matched, expectedMs, signal = opts.signal) => {
+    if (matched && !matchesSourceTrack(matched, track)) return null;
     if (!res?.url) { errors.push('没有拿到播放地址'); return null; }
-    if (!(await quickAudioCheck(res.url))) { errors.push('返回的地址无法播放'); return null; }
-    const actualMs = await probeDurationMs(res.url);
+    if (sameSource({ ...res, matched }, opts.failedSource)) return null;
+    if (!(await quickAudioCheck(res.url, 9000, signal))) { errors.push('返回的地址无法播放'); return null; }
+    const actualMs = await probeDurationMs(res.url, 9000, signal);
+    if (signal?.aborted) return null;
+    if (matched && !matchesSourceTrack(matched, track, actualMs)) return null;
+    if (res.lxId && !matched && actualMs && expectedMs > 0 &&
+        !matchingDuration(actualMs, Number(expectedMs))) return null;
     const v = classifyDuration(actualMs, expectedMs);
     if (v.ok) {
       if (matched) { res.fallbackFrom = track.source; res.matched = matched; }
@@ -1186,18 +1282,51 @@ export async function resolveTrack(track, opts = {}) {
     return null;
   };
 
+  let unavailable = opts.failedSource;
+  const savedTrack = remembered?.track;
+  if (savedTrack && (playbackSourceKey(savedTrack) === playbackSourceKey(track) || matchesSourceTrack(savedTrack, track)) && (remembered.lxId
+    ? getEnabledLxIds(store.settings).includes(remembered.lxId)
+    : (store.settings.enabledSources || []).includes(savedTrack.source))) {
+    const candidate = { ...track, ...savedTrack, extra: savedTrack.extra };
+    const controller = new AbortController();
+    const stop = () => controller.abort();
+    if (opts.signal?.aborted) stop();
+    else opts.signal?.addEventListener('abort', stop, { once: true });
+    const timeout = setTimeout(stop, 6500);
+    try {
+      const resolved = remembered.lxId
+        ? await resolveByLx(remembered.lxId, candidate, { quality: store.settings.quality, signal: controller.signal })
+        : await resolveDirectTrack(candidate, { signal: controller.signal });
+      const matched = playbackSourceKey(candidate) === playbackSourceKey(track) ? null : candidate;
+      const out = await evaluate(resolved, resolved.matchedKw || matched, track.duration, controller.signal);
+      if (out) {
+        out.playbackSource = remembered;
+        if (remembered.lxId) out.viaLx = resolved.lxName || remembered.lxId;
+        return out;
+      }
+    } catch (error) {
+      errors.push(error?.message || '上次使用的音源不可用');
+    } finally {
+      clearTimeout(timeout);
+      opts.signal?.removeEventListener('abort', stop);
+    }
+    unavailable = remembered;
+  }
+  if (!opts.skipOriginal && canReuse && !sameSource(cached, unavailable)) return cached;
+  const skipDirect = (candidate) => samePlaybackSource(playbackSource(candidate, {}), unavailable);
+
   // 用户在搜索行点了「洛雪」或某个具体洛雪源：先用洛雪解析并直接播放
   if (lxPref) {
     triedLxBeforeNative = lxPref === 'auto';
     try {
       const lxRes = lxPref === 'auto'
-        ? await resolveByAnyEnabledLx(track, getEnabledLxIds(store.settings), { quality: store.settings.quality })
+        ? await resolveByAnyEnabledLx(track, getEnabledLxIds(store.settings), { quality: store.settings.quality, signal: opts.signal })
         : await resolveByLx(lxPref, track, { quality: store.settings.quality });
       const out = await evaluate(lxRes, lxRes.matchedKw || null, track.duration);
       if (out) {
         out.viaLx = lxRes.lxName || lxRes.lxId;
         out.fallbackFrom = track.source;
-        track.extra = { ...(track.extra || {}), preResolved: { url: out.url, rawUrl: out.rawUrl || out.url, viaLx: out.viaLx, at: Date.now() } };
+        track.extra = { ...(track.extra || {}), preResolved: { url: out.url, rawUrl: out.rawUrl || out.url, viaLx: out.viaLx, playbackSource: playbackSource(track, out), at: Date.now() } };
         return out;
       }
     } catch (e) {
@@ -1207,7 +1336,7 @@ export async function resolveTrack(track, opts = {}) {
         try {
           const others = getEnabledLxIds(store.settings).filter((id) => id !== lxPref);
           if (others.length) {
-            const lxRes = await resolveByAnyEnabledLx(track, others, { quality: store.settings.quality });
+            const lxRes = await resolveByAnyEnabledLx(track, others, { quality: store.settings.quality, signal: opts.signal });
             const out = await evaluate(lxRes, lxRes.matchedKw || null, track.duration);
             if (out) {
               out.viaLx = lxRes.lxName || lxRes.lxId;
@@ -1221,7 +1350,7 @@ export async function resolveTrack(track, opts = {}) {
   }
 
   try {
-    const direct = await impl.resolve(track, { quality: store.settings.quality });
+    const direct = opts.skipOriginal || skipDirect(track) ? null : await resolveDirectTrack(track, { signal: opts.signal });
     const out = await evaluate(direct, null, track.duration);
     if (out) return out;
   } catch (e) {
@@ -1241,28 +1370,66 @@ export async function resolveTrack(track, opts = {}) {
     throw new Error(lastError || errors[errors.length - 1] || '原音源不可用');
   }
 
-  // 第 1 级：洛雪音源链路（酷我车机签名 / 曲库匹配 / 星海酷狗咪咕 / 遇风 QQ）
-  const lxIds = getEnabledLxIds(store.settings);
+  // 优先验证 B 站音源
+  if (track.source !== 'bilibili') {
+    try {
+      const biliList = await findBilibiliAlternative(track, { limit: 3, signal: opts.signal });
+      for (const b of biliList) {
+        if (skipDirect(b)) continue;
+        try {
+          const res = await resolveDirectTrack(b, { signal: opts.signal });
+          const out = await evaluate(res, b, track.duration);
+          if (out) return out;
+        } catch (err) { errors.push(err.message); }
+      }
+    } catch (err) { errors.push(err.message); }
+  }
+
+  // B 站没有可用匹配时，逐条验证洛雪链路。
+  const lxIds = getEnabledLxIds(store.settings).filter((id) => id !== unavailable?.lxId);
   if (lxIds.length && !triedLxBeforeNative) {
     try {
-      const lxRes = await resolveByAnyEnabledLx(track, lxIds, { quality: store.settings.quality });
-      const out = await evaluate(lxRes, lxRes.matchedKw || null, track.duration);
-      if (out) {
-        out.viaLx = lxRes.lxName || lxRes.lxId;
-        return out;
-      }
+      return await resolveByAnyEnabledLx(track, lxIds, {
+        quality: store.settings.quality,
+        signal: opts.signal,
+        accept: async (res, signal) => {
+          const out = await evaluate(res, res.matchedKw || null, track.duration, signal);
+          if (out) out.viaLx = res.lxName || res.lxId;
+          return out;
+        },
+      });
     } catch (err) {
       errors.push(err.message);
     }
   }
 
-  // 第 2 级：聚合站（歌曲宝 / 下歌宝 / 歌曲海）
+  const tryAlternatives = async (candidates) => {
+    for (const candidate of candidates) {
+      if (opts.signal?.aborted) break;
+      if (skipDirect(candidate) || !matchesSourceTrack(candidate, track)) continue;
+      try {
+        const res = await resolveDirectTrack(candidate, { signal: opts.signal });
+        const out = await evaluate(res, candidate, track.duration);
+        if (out) return out;
+      } catch (err) {
+        errors.push(err.message);
+      }
+    }
+    return null;
+  };
+
+  const sibling = await tryAlternatives((opts.siblings || []).filter((candidate) =>
+    candidate.source !== 'bilibili' && candidate.key !== track.key &&
+    (store.settings.enabledSources || []).includes(candidate.source)));
+  if (sibling) return sibling;
+
+  // 聚合站（歌曲宝 / 下歌宝 / 歌曲海）
   if (!AGG_SOURCE_KEYS.includes(track.source)) {
     try {
-      const agg = await findAggregatorMatch(track);
-      if (agg) {
-        const res = await SOURCE_IMPL[agg.source].resolve(agg, { quality: store.settings.quality });
-        const out = await evaluate(res, agg, agg.duration || track.duration);
+      const agg = await findAggregatorMatch(track, { signal: opts.signal });
+      if (agg && !skipDirect(agg)) {
+        const res = await resolveDirectTrack(agg, { signal: opts.signal });
+        const out = await evaluate(res, agg, track.duration);
         if (out) return out;
       }
     } catch (err) {
@@ -1270,30 +1437,9 @@ export async function resolveTrack(track, opts = {}) {
     }
   }
 
-  // 第 3 级：其它常规音源（按用户偏好平台顺序优先）
-  const alternatives = await findAlternatives(track);
-  for (const alt of alternatives) {
-    try {
-      const res = await SOURCE_IMPL[alt.source].resolve(alt, { quality: store.settings.quality });
-      const out = await evaluate(res, alt, alt.duration || track.duration);
-      if (out) return out;
-    } catch (err) {
-      errors.push(err.message);
-    }
-  }
-
-  // 第 4 级：B 站高音质全长音频兜底（数字专辑独占/付费曲如《采石》《河北墨麒麟》最后防线）
-  if (track.source !== 'bilibili' && !AGG_SOURCE_KEYS.includes(track.source)) {
-    try {
-      const biliList = await findBilibiliAlternative(track, { limit: 3 });
-      for (const b of biliList) {
-        try {
-          const res = await SOURCE_IMPL.bilibili.resolve(b, { quality: store.settings.quality });
-          const out = await evaluate(res, b, b.duration || track.duration);
-          if (out) return out;
-        } catch (err) { errors.push(err.message); }
-      }
-    } catch (err) { errors.push(err.message); }
+  if (!opts.signal?.aborted) {
+    const alternative = await tryAlternatives(await findAlternatives(track, { signal: opts.signal }));
+    if (alternative) return alternative;
   }
 
   // 多平台对比后：如果确实找不到完整音源，但有一个能播的片段，就把它交给播放器并标记 trial
@@ -1309,19 +1455,11 @@ export async function resolveTrack(track, opts = {}) {
   throw new Error(`所有音源都无法播放（${errors[errors.length - 1] || lastError || '未知错误'}）`);
 }
 
-/** 候选项时长与原曲是否相符（双方都有时长时才算；差太多说明是同名的另一首歌） */
-function durationCompatible(cand, track) {
-  const a = Number(cand?.duration) || 0;
-  const b = Number(track?.duration) || 0;
-  if (!a || !b) return true;
-  return Math.abs(a - b) <= Math.max(30000, b * 0.15);
-}
-
 /** 在其它常规音源里找同名歌曲，按相似度倒序返回前若干个候选 */
-export async function findAlternatives(track) {
+export async function findAlternatives(track, { signal } = {}) {
   const pref = store.settings.prefSources || [];
   const enabled = (store.settings.enabledSources || [])
-    .filter((s) => s !== track.source && SOURCE_IMPL[s] && !AGG_SOURCE_KEYS.includes(s))
+    .filter((s) => s !== track.source && s !== 'bilibili' && SOURCE_IMPL[s] && !AGG_SOURCE_KEYS.includes(s))
     .sort((a, b) => {
       const ia = pref.indexOf(a) >= 0 ? pref.indexOf(a) : 999;
       const ib = pref.indexOf(b) >= 0 ? pref.indexOf(b) : 999;
@@ -1332,11 +1470,11 @@ export async function findAlternatives(track) {
 
   const buckets = await pMap(enabled, async (src) => {
     try {
-      const list = await SOURCE_IMPL[src].search(query, { limit: 8 });
+      const list = await searchOne(src, query, { limit: 8, signal });
       const rows = [];
       for (const cand of list) {
         // 只同名不算同一首歌：时长差太多（如「采石」撞上一首 938 秒的同名曲）会让换源播错歌
-        if (!durationCompatible(cand, track)) continue;
+        if (!matchesSourceTrack(cand, track)) continue;
         const score = similarity(cand.name, track.name) * 0.65 +
                       similarity(cand.artist, track.artist) * 0.35;
         if (score >= 0.62) rows.push({ ...cand, __score: score });
@@ -1374,50 +1512,22 @@ function normSongForMatch(s) {
  * 专为网易数字专辑（如万青《采石》《河北墨麒麟》）或 QQ 付费曲在其它平台无版权/无库时兜底。
  * 返回排序后的候选 track 列表（调用方负责 resolve + 时长/音频预检）。
  */
-export async function findBilibiliAlternative(track, { limit = 3 } = {}) {
+export async function findBilibiliAlternative(track, { limit = 3, signal } = {}) {
   if (!track || track.source === 'bilibili') return [];
   if (!(store.settings.enabledSources || []).includes('bilibili')) return [];
 
   const cleanName = baseName(track.name) || track.name;
   const rawArtist = String(track.artist || '').split('/')[0].trim();
   const hasRealArtist = !!rawArtist && rawArtist !== '未知歌手' && !/UP\s*主/i.test(rawArtist);
-  const targetName = normSongForMatch(cleanName);
-  if (!targetName) return [];
+  if (!cleanName) return [];
 
-  const filterCandidates = (list) => {
-    const out = [];
-    for (const cand of list || []) {
-      if (!cand?.id || cand.extra?.biliBad) continue;
-      const cn = normSongForMatch(cand.name);
-      if (!cn) continue;
-      const nameSim = cn === targetName ? 1 : similarity(cn, targetName);
-      const contains = targetName.length >= 2 && (cn.includes(targetName) || targetName.includes(cn));
-      if (!(cn === targetName || nameSim >= 0.76 || contains)) continue;
-
-      // 时长与曲目元数据对齐（±12% 或 ±20s 容差），并排除 45 秒以下的短视频片段
-      let durBonus = 0;
-      if (track.duration > 45000) {
-        if (cand.duration > 0 && cand.duration < 45000) continue;
-        if (cand.duration > 0) {
-          const diff = Math.abs(cand.duration - track.duration);
-          const tol = Math.max(20000, track.duration * 0.12);
-          if (diff > tol) continue;
-          durBonus = diff <= 5000 ? 25 : diff <= 15000 ? 20 : 12;
-        }
-      }
-
-      const ca = String(cand.artist || '').split('/')[0];
-      const artistSim = hasRealArtist && !cand.extra?.artistUnknown
-        ? similarity(toSimplified(ca), toSimplified(rawArtist))
-        : 0.5;
-      // 播放量轻微的加分（原曲高音质版往往播放量更高），不影响时长匹配主导
-      const playBonus = Math.min(5, Math.log10(Math.max(1, cand.extra?.play || 1)) * 0.6);
-      const score = nameSim * 45 + durBonus + artistSim * 25 + playBonus + (cn === targetName ? 8 : 0);
-      out.push({ ...cand, __biliScore: score });
-    }
-    out.sort((a, b) => b.__biliScore - a.__biliScore);
-    return out;
-  };
+  const filterCandidates = (list) => (list || [])
+    .filter((candidate) => candidate.id && matchesSourceTrack(candidate, track))
+    .sort((a, b) => {
+      const difference = (candidate) => candidate.duration > 0 && track.duration > 0
+        ? Math.abs(candidate.duration - track.duration) : Number.MAX_SAFE_INTEGER;
+      return difference(a) - difference(b) || (b.extra?.play || 0) - (a.extra?.play || 0);
+    });
 
   const triedKeys = new Set();
   const mergeResults = (lists) => {
@@ -1432,10 +1542,10 @@ export async function findBilibiliAlternative(track, { limit = 3 } = {}) {
 
   try {
     const q1 = hasRealArtist ? `${cleanName} ${rawArtist}` : cleanName;
-    const first = await SOURCE_IMPL.bilibili.search(q1, { limit: 20 });
+    const first = await searchOne('bilibili', q1, { limit: 20, signal });
     let picked = filterCandidates(first);
     if (picked.length < 2) {
-      const second = await SOURCE_IMPL.bilibili.search(cleanName, { limit: 20 });
+      const second = await searchOne('bilibili', cleanName, { limit: 20, signal });
       picked = filterCandidates(mergeResults([picked, second]));
     }
     return picked.slice(0, limit);
@@ -1554,19 +1664,18 @@ async function searchLyricOnPlatform(src, track) {
   return null;
 }
 
-const lyricMatchCache = new Map();
 
 /**
  * 取歌词：原音源优先；原音源没有歌词（如 B 站、部分聚合站/洛雪链）时，
  * 自动去网易云 / QQ / 酷我 / 酷狗的歌词库里按「歌名 + 歌手 + 时长」精确匹配同步歌词。
  */
 export async function getLyric(track) {
-  if (!track) return { lrc: '', tlyric: '' };
-  const cacheKey = track.key || `${track.source}:${track.id}`;
-  const hit = lyricMatchCache.get(cacheKey);
-  if (hit && Date.now() - hit.at < (hit.lrc ? 30 * 60 * 1000 : 8 * 60 * 1000)) {
-    return { lrc: hit.lrc, tlyric: hit.tlyric, from: hit.from };
-  }
+  if (!track || track.source === 'local' || isPrivateTrack(track)) return { lrc: '', tlyric: '' };
+  const cacheKey = JSON.stringify([track.source, track.id, track.variant || '', track.key || '']);
+  const generation = lyricCacheGeneration();
+  const hit = await cachedLyric(cacheKey);
+  if (hit) return hit;
+  const remember = (value) => { cacheLyric(cacheKey, value, generation); return value; };
 
   let res = { lrc: '', tlyric: '' };
   const impl = SOURCE_IMPL[track.source];
@@ -1576,12 +1685,11 @@ export async function getLyric(track) {
     } catch { /* 走全局兜底 */ }
   }
   if (res?.lrc && hasTimedLyric(res.lrc)) {
-    lyricMatchCache.set(cacheKey, { lrc: res.lrc, tlyric: res.tlyric || '', from: track.source, at: Date.now() });
-    return { lrc: res.lrc, tlyric: res.tlyric || '', from: track.source };
+    return remember({ lrc: res.lrc, tlyric: res.tlyric || '', from: track.source });
   }
 
   // 原音源无同步歌词：自动到其它歌词库搜寻匹配歌词（网易云 / QQ / 酷我优先并行找，谁匹配好先用谁）
-  const others = ['netease', 'qq', 'kuwo', 'kugou'].filter((s) => s !== track.source && SOURCE_IMPL[s]);
+  const others = ['netease', 'qq', 'kuwo', 'kugou'].filter((s) => s !== track.source && s !== 'bilibili' && SOURCE_IMPL[s]);
   const results = await Promise.allSettled(
     others.map((src) => Promise.race([
       searchLyricOnPlatform(src, track),
@@ -1591,8 +1699,7 @@ export async function getLyric(track) {
   for (let i = 0; i < results.length; i++) {
     const v = results[i].status === 'fulfilled' ? results[i].value : null;
     if (v?.lrc && hasTimedLyric(v.lrc)) {
-      lyricMatchCache.set(cacheKey, { lrc: v.lrc, tlyric: v.tlyric, from: v.from, at: Date.now() });
-      return v;
+      return remember(v);
     }
   }
 
@@ -1600,14 +1707,12 @@ export async function getLyric(track) {
   try {
     const lrc = await kugouLyricByKeyword(track);
     if (lrc && hasTimedLyric(lrc)) {
-      lyricMatchCache.set(cacheKey, { lrc, tlyric: '', from: 'kugou', at: Date.now() });
-      return { lrc, tlyric: '', from: 'kugou' };
+      return remember({ lrc, tlyric: '', from: 'kugou' });
     }
   } catch { /* ignore */ }
 
   const out = { lrc: res?.lrc || '', tlyric: res?.tlyric || '', from: track.source };
-  lyricMatchCache.set(cacheKey, { ...out, at: Date.now() });
-  return out;
+  return remember(out);
 }
 
 /** 解析 LRC 文本为 [{t, text}] */

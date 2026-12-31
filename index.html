@@ -19,9 +19,22 @@
   <link rel="stylesheet" href="./src/css/layout.css">
   <link rel="stylesheet" href="./src/css/components.css">
   <link rel="stylesheet" href="./src/css/views.css">
+  <link rel="stylesheet" href="./src/css/nowplaying-layouts.css">
 </head>
 
 <body>
+  <section id="startupPanel" class="startup-panel" aria-labelledby="startupTitle">
+    <h1 id="startupTitle">正在启动 BM Free Music</h1>
+    <p id="startupStage" role="status">载入应用页面</p>
+    <div id="startupActions" hidden>
+      <button id="startupRetry" type="button">重试</button>
+      <button id="startupCompat" type="button">兼容模式</button>
+      <button id="startupReport" type="button">预览诊断</button>
+      <button id="startupCopy" type="button" hidden>复制诊断</button>
+      <textarea id="startupDetails" aria-label="诊断预览" rows="8" readonly hidden></textarea>
+    </div>
+    <noscript>需要启用 JavaScript 才能启动播放器。</noscript>
+  </section>
   <a class="visually-hidden" href="#main">跳到主内容</a>
 
   <div class="app">
@@ -172,7 +185,7 @@
   <!-- 隐藏的音频元素 -->
   <audio id="audio" preload="metadata" crossorigin="anonymous"></audio>
 
-  <script type="module" src="./src/js/app.js"></script>
+  <script id="bmfmStartup" src="./src/js/boot.js" data-entry="./src/js/app.js"></script>
 </body>
 
 </html>

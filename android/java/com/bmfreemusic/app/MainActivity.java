@@ -9,9 +9,12 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.ApplicationInfo;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
+import android.net.ConnectivityManager;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
@@ -28,10 +31,15 @@ import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.PermissionRequest;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -56,12 +64,30 @@ import java.util.Map;
  *   2. 网页登录：在应用内打开平台登录页，登录成功后自动抓取 Cookie 回传给前端
  */
 public class MainActivity extends Activity {
+    private PlaybackEngineBridge playbackEngine;
+    private WebDavBridge webDav;
+    private volatile boolean nativeAudioInUse;
 
     private WebView web;
+    private static final int REMOTE_CAMERA_PERMISSION = 1124;
+    private volatile long remoteCameraArmedUntil;
+    private PermissionRequest remoteCameraRequest;
     private LocalServer server;
     private BroadcastReceiver downloadReceiver;
     private ValueCallback<Uri[]> filePathCallback;
     private static final int FILE_CHOOSER_REQUEST = 4202;
+    private static final int LOCAL_AUDIO_REQUEST = 4203;
+    private static final int REMOTE_FILE_REQUEST = 4204;
+    private volatile Uri remoteSelectedFile;
+    private volatile java.util.concurrent.Future<?> remoteFileTask;
+
+    private void remoteFileEvent(String callback, String value) {
+        runOnUiThread(() -> {
+            if (web != null && !isDestroyed()) web.evaluateJavascript(
+                    "window." + callback + "&&window." + callback + "(" + value + ")", null);
+        });
+    }
+
     private long lastBackPressed = 0;
     private volatile boolean canGoBack = false;
 
@@ -100,14 +126,26 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        PlaybackWidget.initialize(this);
 
         Window w = getWindow();
         w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         try {
-            server = new LocalServer(getApplicationContext());
-            int port = server.start();
+            libraryDatabase = new LibraryDatabase(this);
+            libraryBackups = new LibraryBackups(this, libraryDatabase);
+            server = LocalServer.forProcess(this);
+            int port = server.port;
+            playbackEngine = PlaybackEngineBridge.create(this, this::publishNativeAudio);
+            webDav = WebDavBridge.create(this, (id, result) -> runOnUiThread(() -> {
+                if (web == null || isDestroyed()) return;
+                web.evaluateJavascript("window.__bmfmWebDavResult&&window.__bmfmWebDavResult("
+                        + JSONObject.quote(id) + "," + JSONObject.quote(result) + ")", null);
+            }));
 
+            if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                WebView.setWebContentsDebuggingEnabled(true);
+            }
             web = new WebView(this);
             web.setLayoutParams(new ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -127,7 +165,7 @@ public class MainActivity extends Activity {
             s.setSupportZoom(false);
             s.setBuiltInZoomControls(false);
             s.setDisplayZoomControls(false);
-            s.setTextZoom(100);                 // 忽略系统字体大小
+            s.setTextZoom(Math.round(getResources().getConfiguration().fontScale * 100));
             s.setUseWideViewPort(false);        // 1 CSS px = 1 dp
             s.setLoadWithOverviewMode(false);   // 不为了「一屏显示」而整页缩小
 
@@ -148,6 +186,29 @@ public class MainActivity extends Activity {
 
             // 支持 <input type="file">（导入备份/歌单 JSON、开屏媒体等）
             web.setWebChromeClient(new WebChromeClient() {
+                @Override public void onPermissionRequest(PermissionRequest request) {
+                    Uri origin = request.getOrigin();
+                    String[] resources = request.getResources();
+                    boolean armed = android.os.SystemClock.elapsedRealtime() < remoteCameraArmedUntil;
+                    remoteCameraArmedUntil = 0;
+                    if (!armed || remoteCameraRequest != null || !"http".equals(origin.getScheme())
+                            || !"127.0.0.1".equals(origin.getHost()) || origin.getPort() != port
+                            || resources.length != 1 || !PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resources[0])) {
+                        request.deny();
+                        return;
+                    }
+                    if (checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        request.grant(new String[]{ PermissionRequest.RESOURCE_VIDEO_CAPTURE });
+                        return;
+                    }
+                    remoteCameraRequest = request;
+                    requestPermissions(new String[]{ android.Manifest.permission.CAMERA }, REMOTE_CAMERA_PERMISSION);
+                }
+
+                @Override public void onPermissionRequestCanceled(PermissionRequest request) {
+                    if (remoteCameraRequest == request) remoteCameraRequest = null;
+                }
+
                 @Override
                 public boolean onShowFileChooser(WebView webView,
                                                  ValueCallback<Uri[]> callback,
@@ -164,8 +225,8 @@ public class MainActivity extends Activity {
                                 ? fileChooserParams.getAcceptTypes() : null;
                         String first = (accepts != null && accepts.length > 0 && accepts[0] != null)
                                 ? accepts[0].trim() : "*/*";
-                        // json 类型在不少系统选择器里匹配不到文件，放宽为 */*
-                        if (first.isEmpty() || "*/*".equals(first) || first.contains("json")) {
+                        // 扩展名不是 Android MIME 类型，交由前端验证实际文件内容。
+                        if (first.isEmpty() || first.startsWith(".") || "*/*".equals(first) || first.contains("json")) {
                             intent.setType("*/*");
                         } else {
                             intent.setType(first);
@@ -185,8 +246,20 @@ public class MainActivity extends Activity {
             });
             web.setWebViewClient(new WebViewClient() {
                 @Override
+                public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                    if (request.isForMainFrame()) showStartupError("HTML_LOAD_ERROR", view);
+                }
+
+                @Override
+                public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse response) {
+                    if (request.isForMainFrame()) showStartupError("HTML_HTTP_" + response.getStatusCode(), view);
+                }
+
+                @Override
                 public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                    if (url.startsWith("http://127.0.0.1")) return false;
+                    Uri destination = Uri.parse(url);
+                    if ("http".equals(destination.getScheme()) && "127.0.0.1".equals(destination.getHost())
+                            && destination.getPort() == port) return false;
                     try {
                         startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
                     } catch (Exception ignored) { }
@@ -195,22 +268,39 @@ public class MainActivity extends Activity {
             });
 
             web.addJavascriptInterface(new NativeBridge(), "BMFMAndroid");
-            web.loadUrl("http://127.0.0.1:" + port + "/index.html");
-            // 装完新包首次启动也清一次缓存
-            web.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    try { web.clearCache(true); } catch (Exception ignored) { }
-                }
-            }, 1500);
+            web.loadUrl("http://127.0.0.1:" + port + "/index.html?host=android");
 
-            setupPlaybackService();
             registerDownloadReceiver();
             requestNotifyPermission();
         } catch (Exception e) {
-            Toast.makeText(this, "启动失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+            showStartupError("LOCAL_START_FAILED", null);
             finish();
         }
+    }
+
+    private void showStartupError(String code, WebView failedView) {
+        if (isFinishing()) return;
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        int padding = (int) (24 * getResources().getDisplayMetrics().density);
+        panel.setPadding(padding, padding, padding, padding);
+        TextView title = new TextView(this);
+        title.setText("BM Free Music 未能启动\n" + code);
+        panel.addView(title);
+        Button retry = new Button(this);
+        retry.setText("重试");
+        retry.setOnClickListener(view -> recreate());
+        panel.addView(retry);
+        if (failedView != null && server != null) {
+            Button compat = new Button(this);
+            compat.setText("兼容模式");
+            compat.setOnClickListener(view -> {
+                setContentView(failedView);
+                failedView.loadUrl("http://127.0.0.1:" + server.port + "/index.html?host=android&compat=1");
+            });
+            panel.addView(compat);
+        }
+        setContentView(panel);
     }
 
     /* ======================================================================
@@ -242,6 +332,35 @@ public class MainActivity extends Activity {
         };
     }
 
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (web != null && "com.bmfreemusic.app.WIDGET_OPEN".equals(intent.getAction())) {
+            web.evaluateJavascript("window.__bmfmOpenWidget&&window.__bmfmOpenWidget()", null);
+        }
+    }
+
+    private void publishNativeAudio(String value) {
+        if (web == null || isDestroyed()) return;
+        web.evaluateJavascript("window.__bmfmNativeAudio&&window.__bmfmNativeAudio(" + JSONObject.quote(value) + ")", null);
+    }
+
+    @Override public void onConfigurationChanged(android.content.res.Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        if (web != null) web.getSettings().setTextZoom(Math.round(configuration.fontScale * 100));
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode != REMOTE_CAMERA_PERMISSION) return;
+        PermissionRequest request = remoteCameraRequest;
+        remoteCameraRequest = null;
+        if (request == null) return;
+        if (results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED && !isDestroyed()) {
+            request.grant(new String[]{ PermissionRequest.RESOURCE_VIDEO_CAPTURE });
+        } else request.deny();
+    }
+
     private void requestNotifyPermission() {
         if (Build.VERSION.SDK_INT >= 33) {
             try {
@@ -256,7 +375,290 @@ public class MainActivity extends Activity {
     /* ======================================================================
        给前端调用的原生桥
        ====================================================================== */
+    private static final long UPDATE_TEMP_LIMIT = 256L * 1024 * 1024;
+    private static final Object UPDATE_TEMP_LOCK = new Object();
+    private static boolean downloadingUpdate;
+
+    private File pendingUpdate() { return new File(getCacheDir(), "update.apk.part"); }
+
+    private final java.util.concurrent.ThreadPoolExecutor remoteRequests =
+            new java.util.concurrent.ThreadPoolExecutor(1, 1, 0L,
+                    java.util.concurrent.TimeUnit.MILLISECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<>(4));
+
     private class NativeBridge {
+        @JavascriptInterface
+        public boolean consumeWidgetOpen() {
+            Intent intent = getIntent();
+            if (intent == null || !"com.bmfreemusic.app.WIDGET_OPEN".equals(intent.getAction())) return false;
+            intent.setAction(null);
+            return true;
+        }
+
+        @JavascriptInterface
+        public void pickRemoteFile() {
+            runOnUiThread(() -> {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.setType("*/*");
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                try { startActivityForResult(intent, REMOTE_FILE_REQUEST); }
+                catch (RuntimeException error) { remoteFileEvent("__bmfmRemoteFileSelected", "null"); }
+            });
+        }
+
+        @JavascriptInterface
+        public void cancelRemoteFile() {
+            java.util.concurrent.Future<?> task = remoteFileTask;
+            if (task != null) task.cancel(true);
+        }
+
+        @JavascriptInterface
+        public boolean uploadRemoteFile(String payload) {
+            Uri uri = remoteSelectedFile;
+            if (uri == null || payload == null || payload.length() > 8192) return false;
+            if (remoteFileTask != null && !remoteFileTask.isDone()) return false;
+            try {
+                remoteFileTask = remoteRequests.submit(() -> {
+                    String result = "{\"status\":0}";
+                    try (InputStream input = getContentResolver().openInputStream(uri)) {
+                        if (input != null) result = RemoteClient.request(payload, input,
+                                bytes -> remoteFileEvent("__bmfmRemoteFileProgress", Long.toString(bytes)));
+                    } catch (Exception ignored) { }
+                    remoteFileEvent("__bmfmRemoteFileResponse", result);
+                });
+                return true;
+            } catch (java.util.concurrent.RejectedExecutionException error) { return false; }
+        }
+
+        private final RemoteDeviceStore remoteDevice = new RemoteDeviceStore(MainActivity.this);
+
+        @JavascriptInterface
+        public String loadRemoteDevice() {
+            try { return remoteDevice.read(); }
+            catch (Exception error) { return null; }
+        }
+
+        @JavascriptInterface
+        public boolean saveRemoteDevice(String payload) {
+            if (payload != null && payload.length() > 4096) return false;
+            try { remoteDevice.save(payload); return true; }
+            catch (Exception error) { return false; }
+        }
+
+        @JavascriptInterface
+        public void armRemoteCamera() {
+            remoteCameraArmedUntil = android.os.SystemClock.elapsedRealtime() + 6000;
+        }
+
+        @JavascriptInterface
+        public void cancelRemoteCamera() {
+            remoteCameraArmedUntil = 0;
+            runOnUiThread(() -> {
+                if (remoteCameraRequest == null) return;
+                remoteCameraRequest.deny();
+                remoteCameraRequest = null;
+            });
+        }
+        @JavascriptInterface
+        public boolean localContentId(String id, String rawUri) {
+            if (id == null || id.length() > 128 || rawUri == null || rawUri.length() > 4096) return false;
+            Uri uri = Uri.parse(rawUri);
+            if (!"content".equals(uri.getScheme())) return false;
+            try {
+                remoteRequests.execute(() -> {
+                    String result = null;
+                    try {
+                        boolean granted = false;
+                        for (android.content.UriPermission permission : getContentResolver().getPersistedUriPermissions()) {
+                            if (permission.isReadPermission() && uri.equals(permission.getUri())) {
+                                granted = true;
+                                break;
+                            }
+                        }
+                        if (granted) {
+                            java.security.MessageDigest hash = java.security.MessageDigest.getInstance("SHA-256");
+                            try (InputStream stream = getContentResolver().openInputStream(uri)) {
+                                if (stream != null) {
+                                    int count;
+                                    byte[] buffer = new byte[64 * 1024];
+                                    while ((count = stream.read(buffer)) != -1) {
+                                        if (Thread.currentThread().isInterrupted()) throw new java.io.IOException("Cancelled");
+                                        hash.update(buffer, 0, count);
+                                    }
+                                    StringBuilder hex = new StringBuilder("sha256:");
+                                    for (byte value : hash.digest()) {
+                                        hex.append(Character.forDigit((value >>> 4) & 15, 16));
+                                        hex.append(Character.forDigit(value & 15, 16));
+                                    }
+                                    result = hex.toString();
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) { }
+                    String encoded = result == null ? "null" : JSONObject.quote(result);
+                    runOnUiThread(() -> {
+                        if (web != null && !isDestroyed()) web.evaluateJavascript(
+                                "window.__bmfmLocalContentId&&window.__bmfmLocalContentId("
+                                        + JSONObject.quote(id) + "," + encoded + ")", null);
+                    });
+                });
+                return true;
+            } catch (java.util.concurrent.RejectedExecutionException error) { return false; }
+        }
+
+        @JavascriptInterface
+        public boolean remoteRequest(String id, String payload) {
+            if (id == null || id.length() > 128 || payload == null || payload.length() > 16384) return false;
+            try {
+                remoteRequests.execute(() -> {
+                    String response;
+                    try { response = RemoteClient.request(payload); }
+                    catch (Exception error) { response = "{\"status\":0}"; }
+                    String body = response;
+                    runOnUiThread(() -> {
+                        if (web != null && !isDestroyed()) web.evaluateJavascript(
+                                "window.__bmfmRemoteResponse&&window.__bmfmRemoteResponse("
+                                        + JSONObject.quote(id) + "," + JSONObject.quote(body) + ")", null);
+                    });
+                });
+                return true;
+            } catch (java.util.concurrent.RejectedExecutionException error) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public long downloadTempUsage() {
+            synchronized (UPDATE_TEMP_LOCK) {
+                return downloadingUpdate ? 0 : pendingUpdate().length();
+            }
+        }
+
+        @JavascriptInterface
+        public long clearDownloadTemp() {
+            synchronized (UPDATE_TEMP_LOCK) {
+                File pending = pendingUpdate();
+                return downloadingUpdate || !pending.exists() || pending.delete() ? 0 : -1;
+            }
+        }
+
+        @JavascriptInterface
+        public long downloadTempLimit() { return UPDATE_TEMP_LIMIT; }
+
+        @JavascriptInterface
+        public long coverCacheUsage() { return server == null ? -1 : server.coverCache.usage(); }
+
+        @JavascriptInterface
+        public long clearCoverCache() {
+            if (server == null) return -1;
+            try { return server.coverCache.clear(); }
+            catch (java.io.IOException error) { return -1; }
+        }
+
+        @JavascriptInterface
+        public boolean privateLibraryAvailable() { return server != null && server.privateLibrary() != null; }
+
+        @JavascriptInterface
+        public void privateLibrary(String id, String action, String args) {
+            if (!privateLibraryAvailable()) return;
+            server.privateLibrary().invoke(id, action, args, (requestId, result) -> runOnUiThread(() -> {
+                if (web != null && !isDestroyed()) web.evaluateJavascript(
+                        "window.__bmfmPrivateLibraryResult&&window.__bmfmPrivateLibraryResult("
+                        + JSONObject.quote(requestId) + "," + JSONObject.quote(result) + ")", null);
+            }));
+        }
+        @JavascriptInterface
+        public boolean webDavAvailable() { return webDav != null; }
+
+        @JavascriptInterface
+        public String webDavStatus() {
+            return webDav == null ? "{\"error\":\"SECURE_STORAGE\"}" : webDav.status();
+        }
+
+        @JavascriptInterface
+        public String configureWebDav(String payload) {
+            return webDav == null ? "{\"error\":\"SECURE_STORAGE\"}" : webDav.configure(payload);
+        }
+
+        @JavascriptInterface
+        public void startWebDavRequest(String id, String method, String name, String options) {
+            if (webDav != null) webDav.request(id, method, name, options);
+        }
+
+        @JavascriptInterface
+        public void cancelWebDavRequest(String id) {
+            if (webDav != null) webDav.cancel(id);
+        }
+
+        @JavascriptInterface
+        public String disconnectWebDav() {
+            return webDav == null ? "{\"error\":\"SECURE_STORAGE\"}" : webDav.disconnect();
+        }
+        @JavascriptInterface
+        public boolean nativeAudioAvailable() {
+            return playbackEngine != null;
+        }
+
+        @JavascriptInterface
+        public void connectNativeAudio() {
+            runOnUiThread(() -> { if (playbackEngine != null) playbackEngine.connect(); });
+        }
+
+        @JavascriptInterface
+        public void nativeAudioCommand(String message) {
+            if (message == null || message.length() > 32768) return;
+            runOnUiThread(() -> { if (playbackEngine != null) playbackEngine.command(message); });
+        }
+
+        @JavascriptInterface
+        public void useNativeAudio(boolean enabled) {
+            runOnUiThread(() -> {
+                nativeAudioInUse = enabled;
+                if (enabled) {
+                    PlaybackService.bridge = null;
+                    stopService(new Intent(MainActivity.this, PlaybackService.class));
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void cancelNativeAudio() {
+            runOnUiThread(() -> {
+                if (playbackEngine == null) return;
+                playbackEngine.command("{\"action\":\"stopAll\"}");
+                playbackEngine.disconnect();
+                nativeAudioInUse = false;
+                stopService(new Intent().setClassName(MainActivity.this, getPackageName() + ".Media3PlaybackService"));
+            });
+        }
+
+        @JavascriptInterface
+        public void pickLocalAudio() {
+            runOnUiThread(() -> {
+                try {
+                    Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                            .setType("audio/*")
+                            .addCategory(Intent.CATEGORY_OPENABLE)
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    startActivityForResult(pick, LOCAL_AUDIO_REQUEST);
+                } catch (Exception failure) {
+                    Toast.makeText(MainActivity.this, "无法打开音频选择器", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+        @JavascriptInterface
+        public String bootDiagnostics() {
+            JSONObject report = new JSONObject();
+            try {
+                report.put("version", getPackageManager().getPackageInfo(getPackageName(), 0).versionName);
+                report.put("android", Integer.toString(Build.VERSION.SDK_INT));
+                if (Build.VERSION.SDK_INT >= 26 && WebView.getCurrentWebViewPackage() != null) {
+                    report.put("webView", WebView.getCurrentWebViewPackage().versionName);
+                }
+            } catch (Exception ignored) { }
+            return report.toString();
+        }
         @JavascriptInterface
         public boolean available() {
             return true;
@@ -265,6 +667,14 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String platform() {
             return "android";
+        }
+
+        @JavascriptInterface
+        public boolean isOnWifi() {
+            ConnectivityManager manager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (manager == null) return false;
+            NetworkCapabilities capabilities = manager.getNetworkCapabilities(manager.getActiveNetwork());
+            return capabilities != null && capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
         }
 
         /** 打开平台网页登录，登录成功后回调 window.__bmfmLoginResult */
@@ -304,6 +714,12 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String loadStore() {
             try {
+                JSONObject state = new JSONObject(libraryDatabase.read()).optJSONObject("state");
+                if (state != null) return state.toString();
+            } catch (Exception failure) {
+                android.util.Log.w("BMFMStore", "SQLite library unavailable at startup");
+            }
+            try {
                 return configStore().load();
             } catch (Exception e) {
                 return "";
@@ -311,11 +727,13 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
-        public void saveStore(String json) {
-            if (json == null || json.length() < 2) return;
+        public boolean saveStore(String json) {
+            if (json == null || json.length() < 2) return false;
             try {
-                configStore().save(json);
-            } catch (Exception ignored) { }
+                return configStore().save(json);
+            } catch (Exception ignored) {
+                return false;
+            }
         }
 
         @JavascriptInterface
@@ -323,6 +741,65 @@ public class MainActivity extends Activity {
             try {
                 configStore().clear();
             } catch (Exception ignored) { }
+        }
+
+        @JavascriptInterface
+        public String loadLibrary() {
+            try { return libraryDatabase.read(); }
+            catch (Exception failure) { return ""; }
+        }
+
+        @JavascriptInterface
+        public String loadLegacyLibraryCopies() {
+            try { return configStore().legacyCopies(); }
+            catch (Exception failure) { return ""; }
+        }
+
+        @JavascriptInterface
+        public boolean migrateLibrary(String state, String copies) {
+            try { return libraryDatabase.migrate(state, copies); }
+            catch (Exception failure) { return false; }
+        }
+
+        @JavascriptInterface
+        public boolean saveLibrary(String state, String baseRevision) {
+            try { return libraryDatabase.save(state, Long.parseLong(baseRevision)); }
+            catch (Exception failure) { return false; }
+        }
+
+        @JavascriptInterface
+        public String migratedLibraryCopies() {
+            try { return libraryDatabase.protectionCopies(); }
+            catch (Exception failure) { return ""; }
+        }
+
+        @JavascriptInterface
+        public String readLibraryCheckpoint() {
+            try { return libraryDatabase.readCheckpoint(); }
+            catch (Exception failure) { return ""; }
+        }
+
+        @JavascriptInterface
+        public boolean writeLibraryCheckpoint(String payload) {
+            try { return libraryDatabase.saveCheckpoint(payload); }
+            catch (Exception failure) { return false; }
+        }
+
+        @JavascriptInterface
+        public String createLibraryBackup(String reason) {
+            try { return libraryBackups.create(reason); }
+            catch (Exception failure) { return ""; }
+        }
+
+        @JavascriptInterface
+        public String listLibraryBackups() {
+            try { return libraryBackups.list(); }
+            catch (Exception failure) { return ""; }
+        }
+
+        @JavascriptInterface
+        public String readLibraryBackup(String id) {
+            return libraryBackups.read(id);
         }
 
         /* ---------------- 开屏媒体 ---------------- */
@@ -415,7 +892,7 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String configPath() {
             try {
-                return configStore().primaryPath();
+                return getDatabasePath(LibraryDatabase.NAME).getAbsolutePath();
             } catch (Exception ignored) {
                 return "";
             }
@@ -429,6 +906,7 @@ public class MainActivity extends Activity {
                 @Override
                 public void run() {
                     try {
+                        if (nativeAudioInUse) return;
                         if (PlaybackService.instance == null) setupPlaybackService();
                         if (PlaybackService.instance != null) {
                             PlaybackService.instance.updateFromJson(json);
@@ -500,9 +978,25 @@ public class MainActivity extends Activity {
         /** 把文本（备份 JSON / 歌单 JSON 等）真正保存到 下载/BMFreeMusic/ 下 */
         @JavascriptInterface
         public String saveTextFile(String filename, String mime, String content) {
-            String safe = safeFileName(filename);
             String text = content == null ? "" : content;
-            byte[] bytes = text.getBytes(Charset.forName("UTF-8"));
+            return saveExport(filename, mime, text.getBytes(Charset.forName("UTF-8")));
+        }
+
+        @JavascriptInterface
+        public String saveShareCard(String base64) {
+            String invalid = "{\"ok\":false,\"error\":\"无效的 PNG 图片\"}";
+            if (base64 == null || base64.length() > 4 * 1024 * 1024) return invalid;
+            byte[] bytes;
+            try { bytes = android.util.Base64.decode(base64, android.util.Base64.NO_WRAP); }
+            catch (IllegalArgumentException ignored) { return invalid; }
+            byte[] signature = {(byte) 137, 80, 78, 71, 13, 10, 26, 10};
+            if (bytes.length < signature.length) return invalid;
+            for (int i = 0; i < signature.length; i++) if (bytes[i] != signature[i]) return invalid;
+            return saveExport("BMFreeMusic-card-" + System.currentTimeMillis() + ".png", "image/png", bytes);
+        }
+
+        private String saveExport(String filename, String mime, byte[] bytes) {
+            String safe = safeFileName(filename);
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     // 先清理同名旧文件，避免 MediaStore 自动改名成 "xxx (1).json"
@@ -573,6 +1067,10 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void updateApk(final String url, final String filename) {
             if (url == null || url.isEmpty()) return;
+            synchronized (UPDATE_TEMP_LOCK) {
+                if (downloadingUpdate) return;
+                downloadingUpdate = true;
+            }
             new Thread(new Runnable() {
                 @Override
                 public void run() {
@@ -590,36 +1088,36 @@ public class MainActivity extends Activity {
                             toastUi("更新下载失败：HTTP " + code);
                             return;
                         }
-                        int total = conn.getContentLength();
-                        File out = new File(getCacheDir(), "update.apk");
-                        if (out.exists()) out.delete();
-
-                        InputStream in = conn.getInputStream();
-                        FileOutputStream fos = new FileOutputStream(out);
-                        byte[] buf = new byte[16384];
+                        long total = conn.getContentLength();
+                        if (total > UPDATE_TEMP_LIMIT) throw new java.io.IOException("更新包超出大小上限");
+                        File pending = pendingUpdate();
                         long done = 0;
                         int lastPct = -5;
-                        int n;
-                        while ((n = in.read(buf)) > 0) {
-                            fos.write(buf, 0, n);
-                            done += n;
-                            if (total > 0) {
-                                int pct = (int) (done * 100 / total);
-                                if (pct - lastPct >= 5) {
-                                    lastPct = pct;
-                                    notifyProgress(pct);
+                        byte[] buffer = new byte[16384];
+                        try (InputStream input = conn.getInputStream();
+                             FileOutputStream output = new FileOutputStream(pending)) {
+                            int count;
+                            while ((count = input.read(buffer)) != -1) {
+                                if (done + count > UPDATE_TEMP_LIMIT) {
+                                    throw new java.io.IOException("更新包超出大小上限");
+                                }
+                                output.write(buffer, 0, count);
+                                done += count;
+                                if (total > 0) {
+                                    int percent = (int) Math.min(99, done * 100 / total);
+                                    if (percent - lastPct >= 5) {
+                                        lastPct = percent;
+                                        notifyProgress(percent);
+                                    }
                                 }
                             }
                         }
-                        fos.flush();
-                        fos.close();
-                        in.close();
-                        conn.disconnect();   // 下载结束立刻断开，不再占用代理连接
-                        conn = null;
-
-                        if (out.length() < 50000) {
+                        if (done < 50000 || (total > 0 && done != total)) {
                             toastUi("更新包不完整，请重试");
                             return;
+                        }
+                        if (!pending.renameTo(new File(getCacheDir(), "update.apk"))) {
+                            throw new java.io.IOException("无法保存更新包");
                         }
                         notifyProgress(100);
                         installApk();
@@ -627,6 +1125,9 @@ public class MainActivity extends Activity {
                         toastUi("更新下载失败：" + e.getMessage());
                     } finally {
                         if (conn != null) conn.disconnect();
+                        synchronized (UPDATE_TEMP_LOCK) {
+                            downloadingUpdate = false;
+                        }
                     }
                 }
             }).start();
@@ -651,6 +1152,8 @@ public class MainActivity extends Activity {
     private static final String KEY_STATE = "state_json";
 
     private ConfigStore configStore;
+    private LibraryDatabase libraryDatabase;
+    private LibraryBackups libraryBackups;
 
     /** 配置存储：优先 手机存储/BMFreeMusic/，放不下再退到别的统一路径 */
     private ConfigStore configStore() {
@@ -760,6 +1263,49 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REMOTE_FILE_REQUEST) {
+            remoteSelectedFile = null;
+            Uri uri = resultCode == RESULT_OK && data != null ? data.getData() : null;
+            if (uri == null || !"content".equals(uri.getScheme())) {
+                remoteFileEvent("__bmfmRemoteFileSelected", "null");
+                return;
+            }
+            remoteRequests.execute(() -> {
+                try {
+                    String name = null;
+                    try (android.database.Cursor row = getContentResolver().query(uri,
+                            new String[]{ android.provider.OpenableColumns.DISPLAY_NAME }, null, null, null)) {
+                        if (row != null && row.moveToFirst()) name = row.getString(0);
+                    }
+                    if (name == null) throw new java.io.IOException("Missing filename");
+                    java.security.MessageDigest hash = java.security.MessageDigest.getInstance("SHA-256");
+                    long bytes = 0;
+                    try (InputStream file = getContentResolver().openInputStream(uri)) {
+                        if (file == null) throw new java.io.IOException("Missing file");
+                        byte[] buffer = new byte[64 * 1024];
+                        int count;
+                        while ((count = file.read(buffer)) != -1) {
+                            bytes += count;
+                            if (bytes > 1024L * 1024 * 1024) throw new java.io.IOException("File too large");
+                            hash.update(buffer, 0, count);
+                        }
+                    }
+                    StringBuilder hex = new StringBuilder();
+                    for (byte value : hash.digest()) {
+                        hex.append(Character.forDigit((value >>> 4) & 15, 16));
+                        hex.append(Character.forDigit(value & 15, 16));
+                    }
+                    JSONObject info = new JSONObject().put("name", name).put("bytes", bytes).put("sha256", hex.toString());
+                    remoteSelectedFile = uri;
+                    remoteFileEvent("__bmfmRemoteFileSelected", info.toString());
+                } catch (Exception error) { remoteFileEvent("__bmfmRemoteFileSelected", "null"); }
+            });
+            return;
+        }
+        if (requestCode == LOCAL_AUDIO_REQUEST) {
+            if (resultCode == Activity.RESULT_OK && data != null) publishLocalAudio(data);
+            return;
+        }
         if (requestCode == FILE_CHOOSER_REQUEST) {
             ValueCallback<Uri[]> cb = filePathCallback;
             filePathCallback = null;
@@ -779,6 +1325,27 @@ public class MainActivity extends Activity {
             }
             cb.onReceiveValue(results);
         }
+    }
+
+    private void publishLocalAudio(Intent data) {
+        org.json.JSONArray files = new org.json.JSONArray();
+        android.content.ClipData selected = data.getClipData();
+        int count = selected == null ? 1 : selected.getItemCount();
+        for (int i = 0; i < count; i++) {
+            Uri uri = selected == null ? data.getData() : selected.getItemAt(i).getUri();
+            if (uri == null || !"content".equals(uri.getScheme())) continue;
+            try {
+                getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                String name = "本地音频";
+                try (Cursor row = getContentResolver().query(uri,
+                        new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                    if (row != null && row.moveToFirst() && row.getString(0) != null) name = row.getString(0);
+                }
+                String id = java.util.UUID.nameUUIDFromBytes(uri.toString().getBytes(Charset.forName("UTF-8"))).toString();
+                files.put(new JSONObject().put("uri", uri.toString()).put("name", name).put("id", id));
+            } catch (Exception unavailable) { /* a document without a persistent read grant cannot be restored */ }
+        }
+        if (web != null) web.evaluateJavascript("window.__bmfmLocalAudio&&window.__bmfmLocalAudio(" + files + ")", null);
     }
 
     private android.content.SharedPreferences prefs() {
@@ -1064,14 +1631,23 @@ public class MainActivity extends Activity {
             try { unregisterReceiver(downloadReceiver); } catch (Exception ignored) { }
             downloadReceiver = null;
         }
+        remoteCameraArmedUntil = 0;
+        if (remoteCameraRequest != null) {
+            remoteCameraRequest.deny();
+            remoteCameraRequest = null;
+        }
+        remoteRequests.shutdownNow();
         LyricsService.stop(this);
-        if (server != null) server.stop();
+        if (playbackEngine != null) playbackEngine.disconnect();
+        if (webDav != null) webDav.close();
+        PlaybackService.bridge = null;
         if (web != null) {
             try {
                 web.loadUrl("about:blank");
                 web.destroy();
             } catch (Exception ignored) { }
         }
+        if (libraryDatabase != null) libraryDatabase.close();
         super.onDestroy();
     }
 }

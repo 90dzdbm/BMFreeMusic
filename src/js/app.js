@@ -3,8 +3,11 @@
  */
 
 import { store, SOURCES } from './core/store.js';
+import { createHandoffMailbox, createHandoffSource } from './core/sync/handoff.js';
+import { identifyHandoffQueue } from './core/sync/local-identity.js';
 import { initTheme, toggleTheme, applyTheme } from './core/theme.js';
-import { player } from './core/player.js';
+import { player, playbackSession } from './core/player.js';
+import { connectAndroidAudio, takeEngineHandoff } from './platform/android-audio.js';
 import { hydrateIcons, icon, setIcon } from './ui/icons.js';
 import { toast, toastSuccess, toastError, toastInfo } from './ui/toast.js';
 import {
@@ -16,23 +19,12 @@ import { jobs } from './core/jobs.js';
 import { openNowPlaying, closeNowPlaying, isOpen as npIsOpen } from './views/nowplaying.js';
 import { showArtistBio } from './ui/artistbio.js';
 import { resolveTrack } from './api/sources.js';
-import { initUpdateCheck } from './api/update.js';
-import { verifyAccount } from './views/accounts.js';
 import { taskbar } from './ui/taskbar.js';
 import { deskLyrics } from './ui/desklyrics.js';
 import { isHideable, onPlayfailChange } from './core/playfail.js';
 import {
   bindSeekSlider, onProgressFrame, isSeekDragging, readAudioProgress, setProgressFill, isReducedMotion,
 } from './core/progressloop.js';
-
-import * as discoverView from './views/discover.js';
-import * as searchView from './views/search.js';
-import * as libraryView from './views/library.js';
-import * as playlistView from './views/playlist.js';
-import * as accountsView from './views/accounts.js';
-import * as transferView from './views/transfer.js';
-import * as settingsView from './views/settings.js';
-import * as sponsorView from './views/sponsor.js';
 
 /* ==========================================================================
    导航定义
@@ -66,6 +58,7 @@ function parseHash() {
   if (first === 'discover') return { name: 'discover', params: query };
   if (first === 'search') return { name: 'search', params: { ...query, q: query.q || '' } };
   if (first === 'library') return { name: 'library', params: query };
+  if (first === 'private-library') return { name: 'private-library', params: query };
   if (first === 'playlist' && second && third) return { name: 'playlist', params: { source: second, id: third } };
   if (first === 'local' && second) return { name: 'playlist', params: { local: second } };
   if (first === 'liked') return { name: 'playlist', params: { liked: true } };
@@ -79,14 +72,15 @@ function parseHash() {
 }
 
 const VIEWS = {
-  discover: discoverView,
-  search: searchView,
-  library: libraryView,
-  playlist: playlistView,
-  accounts: accountsView,
-  transfer: transferView,
-  settings: settingsView,
-  sponsor: sponsorView,
+  discover: () => import('./views/discover.js'),
+  search: () => import('./views/search.js'),
+  library: () => import('./views/library.js'),
+  'private-library': () => import('./views/private-library.js'),
+  playlist: () => import('./views/playlist.js'),
+  accounts: () => import('./views/accounts.js'),
+  transfer: () => import('./views/transfer.js'),
+  settings: () => import('./views/settings.js'),
+  sponsor: () => import('./views/sponsor.js'),
 };
 
 let cleanup = null;
@@ -148,22 +142,24 @@ async function route() {
   if (direction) { void root.offsetWidth; root.classList.add(direction); } // 强制重算以重启动画
 
   // 高亮侧栏与底部标签栏
-  const navHighlight = ({ playlist: 'library', local: 'library', liked: 'library', recent: 'library' })[name] || name;
+  const navHighlight = ({ playlist: 'library', local: 'library', liked: 'library', recent: 'library', 'private-library': 'library' })[name] || name;
   document.querySelectorAll('.rail__item, .tabbar__item').forEach((el) => {
     el.classList.toggle('is-active', el.dataset.nav === navHighlight);
   });
   const tbTitle = document.getElementById('topbarTitle');
   if (tbTitle) tbTitle.textContent = ({
     discover: '发现', search: '搜索', library: '音乐库', playlist: '歌单', accounts: '平台账号',
-    transfer: '歌单迁移', settings: '设置', sponsor: '赞助支持',
+    transfer: '歌单迁移', settings: '设置', sponsor: '赞助支持', 'private-library': '私人音乐库',
   })[name] || 'BM Free Music';
   if (!player.current || !player.audio?.src) document.title = name === 'discover' ? 'BM Free Music' : titleOf(name);
 
-  const view = VIEWS[name] || discoverView;
+  const loadView = VIEWS[name] || VIEWS.discover;
   let renderErr = null;
   let retCleanup = null;
   try {
-    retCleanup = await view.render(root, params);
+    const view = await loadView();
+    if (rt !== routeSeq) return;
+    retCleanup = await view.render(root, params, { back: isBack });
   } catch (e) {
     renderErr = e;
   }
@@ -186,7 +182,7 @@ async function route() {
 
   const main = mainEl();
   if (main) {
-    if (isBack && savedScroll > 0) {
+    if (isBack && savedScroll > 0 && !cleanup?.restoresScroll) {
       // 返回恢复原来的滚动位置（不再先滚到顶再滚回）；等异步封面/列表撑开后再对齐一次
       main.scrollTop = savedScroll;
       const reapply = () => { if (rt === routeSeq && Math.abs(main.scrollTop - savedScroll) > 2) main.scrollTop = savedScroll; };
@@ -203,7 +199,7 @@ function titleOf(name) {
   const map = {
     discover: '发现', search: '搜索', library: '我的音乐',
     playlist: '歌单', accounts: '平台账号', transfer: '歌单迁移',
-    settings: '设置', sponsor: '赞助支持',
+    settings: '设置', sponsor: '赞助支持', 'private-library': '私人音乐库',
   };
   return `${map[name] || ''} · BM Free Music`;
 }
@@ -441,7 +437,7 @@ function initPlaybar() {
   btnMute.addEventListener('click', () => {
     const muted = player.toggleMute();
     setIcon(btnMute.querySelector('svg'), muted ? 'mute' : 'volume');
-    volume.value = muted ? 0 : Math.round(player.audio.volume * 100);
+    volume.value = muted ? 0 : Math.round((store.settings.volume ?? 0.8) * 100);
     volume.style.setProperty('--val', `${volume.value}%`);
   });
 
@@ -948,30 +944,39 @@ function openTrackMenu(anchor, track) {
    ========================================================================== */
 function initLocalFiles() {
   const input = document.getElementById('localFileInput');
+  const buildTrack = (file, extra) => {
+    const base = file.name.replace(/\.[^.]+$/, '');
+    const m = base.match(/^(.+?)\s*[-–—]\s*(.+)$/);
+    const id = file.id || uid('f');
+    return {
+      key: `local:${id}`, id, source: 'local',
+      name: m ? m[2].trim() : base,
+      artist: m ? m[1].trim() : '本地音乐',
+      album: '本地文件', duration: 0, cover: '',
+      extra: { ...extra, fileName: file.name, size: file.size },
+    };
+  };
 
   input.addEventListener('change', async () => {
     const files = Array.from(input.files || []);
     if (!files.length) return;
     input.value = '';
 
-    const tracks = files.map((file) => {
-      const base = file.name.replace(/\.[^.]+$/, '');
-      const m = base.match(/^(.+?)\s*[-–—]\s*(.+)$/);
-      const artist = m ? m[1].trim() : '本地音乐';
-      const name = m ? m[2].trim() : base;
-      return {
-        key: `local:${uid('f')}`,
-        id: uid('f'),
-        source: 'local',
-        name,
-        artist,
-        album: '本地文件',
-        duration: 0,
-        cover: '',
-        extra: { blobUrl: URL.createObjectURL(file), fileName: file.name, size: file.size },
-      };
-    });
+    acceptTracks(files.map((file) => buildTrack(file, { blobUrl: URL.createObjectURL(file) })));
+  });
 
+  if (window.BMFMAndroid?.pickLocalAudio) {
+    input.addEventListener('click', (event) => {
+      event.preventDefault();
+      window.BMFMAndroid.pickLocalAudio();
+    });
+    window.__bmfmLocalAudio = (files) => {
+      if (!files.length) { toastError('未取得可保留的音频访问权限'); return; }
+      acceptTracks(files.map((file) => buildTrack(file, { androidUri: file.uri })));
+    };
+  }
+
+  function acceptTracks(tracks) {
     const targetPl = window.__bmfmAddFilesTo;
     if (targetPl) {
       const pl = store.getPlaylist(targetPl);
@@ -987,7 +992,7 @@ function initLocalFiles() {
     store.enqueue(tracks);
     player.playList(tracks, 0);
     toastSuccess(`已开始播放 ${tracks.length} 个本地文件`);
-  });
+  }
 }
 
 /* ==========================================================================
@@ -1025,13 +1030,13 @@ function initHotkeys() {
         break;
       case 'ArrowUp':
         e.preventDefault();
-        player.setVolume(Math.min(1, player.audio.volume + 0.05));
-        document.getElementById('volume').value = Math.round(player.audio.volume * 100);
+        player.setVolume(Math.min(1, (store.settings.volume ?? 0.8) + 0.05));
+        document.getElementById('volume').value = Math.round((store.settings.volume ?? 0.8) * 100);
         break;
       case 'ArrowDown':
         e.preventDefault();
-        player.setVolume(Math.max(0, player.audio.volume - 0.05));
-        document.getElementById('volume').value = Math.round(player.audio.volume * 100);
+        player.setVolume(Math.max(0, (store.settings.volume ?? 0.8) - 0.05));
+        document.getElementById('volume').value = Math.round((store.settings.volume ?? 0.8) * 100);
         break;
       case 'f':
       case 'F':
@@ -1194,6 +1199,7 @@ function initNotification() {
 
   let last = '';
   const push = () => {
+    if (player.audio === player.nativeAudio) return;
     const t = player.current;
     if (!t) {
       try { window.BMFMAndroid.hidePlayback?.(); } catch { /* noop */ }
@@ -1222,13 +1228,7 @@ function initNotification() {
 
   // 通知栏 / 锁屏 / 耳机线控发过来的命令
   window.__bmfmCommand = (action) => {
-    try {
-      if (action === 'play') player.resume();
-      else if (action === 'pause') player.pause();
-      else if (action === 'toggle') player.toggle();
-      else if (action === 'next') player.next(true);
-      else if (action === 'prev') player.prev();
-    } catch { /* noop */ }
+    void playbackSession.send(action === 'prev' ? 'previous' : action);
   };
 }
 
@@ -1244,6 +1244,7 @@ async function checkBoundAccounts() {
   const keys = Object.keys(accounts).filter((k) => accounts[k]?.cookie);
   if (!keys.length) return;
 
+  const { verifyAccount } = await VIEWS.accounts();
   const bad = [];
   for (const key of keys) {
     try {
@@ -1289,40 +1290,129 @@ function fixAppHeight() {
   if (window.visualViewport) window.visualViewport.addEventListener('resize', apply);
 }
 
-/** 低端机减负：少跑动画、关掉全屏模糊 */
-function detectLowEnd() {
-  try {
-    const cores = navigator.hardwareConcurrency || 8;
-    const mem = navigator.deviceMemory || 8;
-    if (cores <= 4 || mem <= 3) document.documentElement.classList.add('low-end');
-  } catch { /* 读不到就当好机器 */ }
+function applyRenderingPreferences() {
+  const lowMemory = store.settings.lowMemoryMode === true;
+  const cores = navigator.hardwareConcurrency || 8;
+  const memory = navigator.deviceMemory || 8;
+  const classes = document.documentElement.classList;
+  classes.toggle('low-end', lowMemory || cores <= 4 || memory <= 3);
+  classes.toggle('no-anim', lowMemory || store.settings.animations === false);
 }
 
-function boot() {
-  window.__bmfmBootAt = Date.now();
+async function boot() {
+  window.bmfmStartup?.mark('mounted', '正在初始化界面');
+  window.bmfmStartup?.mark('storage', '读取本地数据');
+  if (await store.prepareAndroidLibrary() || await store.prepareBrowserLibrary()) {
+    player.restoreVolume();
+    player.restoreRate();
+  }
   fixAppHeight();
-  detectLowEnd();
   hydrateIcons(document);   // 先把静态 HTML 里的 data-icon 换成 SVG
 
   // APK 里 WebView 的原生桥可能晚于模块执行，这里补读一次历史数据
   try { store.tryRestoreFromNative(); } catch { /* noop */ }
 
   initTheme();              // 主题切换按钮要操作已存在的 svg
-  // 动效开关：启动时按设置决定是否关闭动画
-  document.documentElement.classList.toggle('no-anim', store.settings.animations === false);
+  window.bmfmStartup?.mark('data', '本地数据可用');
+  applyRenderingPreferences();
   renderRail();
   initTopbar();
   initPlaybar();
   initListInteraction();
   initLocalFiles();
   initHotkeys();
+  const desktop = window.bmfmDesktop;
+  const handoffSource = createHandoffSource({
+    snapshot: playbackSession.getSnapshot,
+    pause: () => playbackSession.pause(),
+  });
+  const incomingHandoff = createHandoffMailbox({
+    prepare: (offer, signal) => player.prepareHandoff(offer, signal),
+    start: (staged, final) => player.startHandoff(staged, final),
+  });
+  let handoffOwner = null;
+  async function remoteHandoff({ action, payload, deviceId }) {
+    if (action === 'push') {
+      const accepted = incomingHandoff.submit(deviceId, payload);
+      const offer = accepted && incomingHandoff.invitation();
+      if (offer) {
+        const title = offer.queue.find((entry) => entry.entryId === offer.currentEntryId)?.name || '当前曲目';
+        openDialog({
+          title: '接收手机播放接力',
+          bodyHTML: `<p>接收「${esc(title)}」和手机播放队列？</p>`,
+          actions: [
+            { label: '拒绝', variant: 'text', onClick: () => {
+              incomingHandoff.decline(offer.transferId);
+              closeDialog();
+            } },
+            { label: '接收', variant: 'filled', onClick: async () => {
+              closeDialog();
+              if (!await incomingHandoff.accept(offer.transferId)) toastInfo('电脑无法准备这首曲目');
+            } },
+          ],
+        });
+      }
+      return { accepted };
+    }
+    if (action === 'status') return incomingHandoff.state(deviceId, payload.transferId);
+    if (action === 'commit') return incomingHandoff.commit(deviceId, payload);
+    if (action === 'withdraw') return { accepted: incomingHandoff.cancel(deviceId, payload.transferId) };
+    if (action === 'offer') {
+      const session = playbackSession.getSnapshot();
+      const { queue, queueEntryIds, settings } = store.state;
+      if (payload.sessionId !== session.sessionId || payload.entryId !== session.entryId
+          || payload.expectedRevision !== session.revision || queue.length > 200) {
+        throw new Error('无法接力当前播放队列');
+      }
+      const identifiedQueue = await identifyHandoffQueue(queue, queueEntryIds.indexOf(session.entryId));
+      const latest = playbackSession.getSnapshot();
+      if (latest.entryId !== session.entryId || latest.queueRevision !== session.queueRevision) {
+        throw new Error('接力准备时播放队列已变化');
+      }
+      const offer = handoffSource.offer({ session: latest, queue: identifiedQueue, queueEntryIds, settings });
+      handoffOwner = deviceId;
+      return offer;
+    }
+    if (handoffOwner !== deviceId) throw new Error('接力设备不匹配');
+    if (action === 'ready') return handoffSource.ready(payload.transferId);
+    if (action === 'finish') return { accepted: handoffSource.finish(payload.transferId) };
+    if (action === 'cancel') return { accepted: handoffSource.cancel(payload.transferId) };
+    throw new Error('未知接力操作');
+  }
+  desktop?.onRemotePlayback?.(async ({ id, kind, payload }) => {
+    try {
+      const result = kind === 'snapshot'
+        ? playbackSession.getRemoteSnapshot(payload)
+        : kind === 'handoff' ? await remoteHandoff(payload) : await playbackSession.dispatchRemote(payload);
+      await desktop.remotePlaybackResult(id, result);
+    } catch {
+      await desktop.remotePlaybackResult(id, undefined).catch(() => {});
+    }
+  });
   initJobs();
   taskbar.init();
   if (store.settings.deskLyrics) deskLyrics.enable();
-  reconcileDownloads();
   initBackBridge();
+  const android = window.BMFMAndroid;
+  if (android?.nativeAudioAvailable?.()) {
+    if (store.settings.androidPlaybackEngine === 'web') {
+      android.cancelNativeAudio();
+    } else {
+      const audio = await connectAndroidAudio(android);
+      if (audio) {
+        android.useNativeAudio(true);
+        player.attachAndroidAudio(audio);
+        audio.addEventListener('native-next', () => playbackSession.next());
+        audio.addEventListener('native-previous', () => playbackSession.previous());
+      } else toastInfo('原生播放器连接失败，已切换到兼容内核');
+    }
+  }
   initNotification();
   initGestureResume();
+  const handoff = android ? takeEngineHandoff() : null;
+  if (handoff) void player.restoreEngineHandoff(handoff);
+  else void player.restorePausedLocalQueue();
+  window.addEventListener('pagehide', () => player.checkpoint());
 
   // 预检/播放失败标记的实时联动：更新徽标并广播给搜索页刷新统计
   let hideScheduled = false;
@@ -1335,6 +1425,7 @@ function boot() {
     }
   });
   store.on('settings', () => {
+    applyRenderingPreferences();
     applyHideFilter();
     document.dispatchEvent(new CustomEvent('bmfm-settings'));
   });
@@ -1371,15 +1462,47 @@ function boot() {
     }
   }, true);
 
-  if (!location.hash) location.hash = '#/discover';
+  if (!location.hash) history.replaceState(history.state, '', '#/discover');
   document.dispatchEvent(new CustomEvent('route-change'));
-  route();
+  const initialRoute = route();
+  if (parseHash().name === 'discover') await initialRoute;
+  window.bmfmStartup?.ready();
+  if (android?.consumeWidgetOpen) {
+    window.__bmfmOpenWidget = () => {
+      if (android.consumeWidgetOpen()) openNowPlaying();
+    };
+    window.__bmfmOpenWidget();
+  }
+  const afterFirstPaint = (work, fallbackDelay) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(work, { timeout: 4000 });
+      } else setTimeout(work, fallbackDelay);
+    }));
+  };
+  afterFirstPaint(reconcileDownloads, 800);
+  if (store.localBackups) {
+    const backUp = async () => {
+      try {
+        await store.localBackups.createBackup('daily');
+      }
+      catch (error) { console.warn('[backup] 日备份未完成', error.message); }
+    };
+    afterFirstPaint(backUp, 1200);
+  }
 
   // 检查更新（12 小时内只查一次）
-  initUpdateCheck();
+  afterFirstPaint(() => import('./api/update.js').then(({ initUpdateCheck }) => initUpdateCheck())
+    .catch((error) => console.warn('[update] 无法初始化更新检查', error)), 1600);
+  if (window.bmfmDesktop?.webDavRequest || window.BMFMAndroid?.webDavAvailable?.()) {
+    const startSync = () => import('./platform/sync-service.js').then(({ syncService }) => syncService())
+      .catch(() => console.warn('[sync] 无法初始化同步服务'));
+    afterFirstPaint(startSync, 2000);
+  }
 
   // 启动时校验一次已绑定的账号，过期了就提醒重登
-  setTimeout(() => checkBoundAccounts(), 6000);
+  setTimeout(() => checkBoundAccounts()
+    .catch((error) => console.warn('[accounts] 无法检查登录状态', error)), 6000);
 
   // 更新下载进度回调
   window.__bmfmUpdateProgress = (pct) => {
@@ -1389,12 +1512,12 @@ function boot() {
   };
 
   // 首次提示
-  if (!localStorage.getItem('bmfm:welcomed')) {
-    localStorage.setItem('bmfm:welcomed', '1');
-    setTimeout(() => {
-      toastInfo('提示：按空格播放/暂停，按 F 打开全屏播放页');
-    }, 1400);
-  }
+  try {
+    if (!localStorage.getItem('bmfm:welcomed')) {
+      localStorage.setItem('bmfm:welcomed', '1');
+      setTimeout(() => toastInfo('提示：按空格播放/暂停，按 F 打开全屏播放页'), 1400);
+    }
+  } catch { /* preferences are optional */ }
 }
 
 if (document.readyState === 'loading') {

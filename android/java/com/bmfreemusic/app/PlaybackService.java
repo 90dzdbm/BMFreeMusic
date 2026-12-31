@@ -98,6 +98,13 @@ public class PlaybackService extends Service {
         mediaSession.setActive(true);
     }
 
+    static boolean dispatchWidget(String action) {
+        PlaybackService active = instance;
+        if (active == null || bridge == null) return false;
+        active.fire(action);
+        return true;
+    }
+
     private void fire(String action) {
         if (bridge != null) {
             try { bridge.onCommand(action); } catch (Exception ignored) { }
@@ -131,12 +138,14 @@ public class PlaybackService extends Service {
        ====================================================================== */
     private void render() {
         if (title == null || title.isEmpty()) {
+            PlaybackWidget.update(this, "", "", false, null);
             clearNotification();
             return;
         }
 
         updateMetadata();
         Bitmap cover = coverUrl.isEmpty() ? null : getCover(coverUrl);
+        PlaybackWidget.update(this, title, artist, playing, cover);
 
         Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? new Notification.Builder(this, CHANNEL_ID)

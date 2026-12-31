@@ -249,6 +249,9 @@
   overflow: hidden;
 }
 
+#resultBody { overflow-anchor: none; }
+#resultsPager { justify-content: center; padding: 12px 0 0; }
+
 .tracklist__head {
   display: grid;
   grid-template-columns: 32px minmax(0, 1.7fr) minmax(0, 1fr) 52px 108px;

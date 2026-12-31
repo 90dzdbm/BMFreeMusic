@@ -247,3 +247,18 @@ html.low-end .playbar,
 html.low-end .menu {
   background: var(--bg-cell);
 }
+.startup-panel {
+  position: fixed;
+  z-index: 2147483647;
+  inset: 0;
+  padding: 24px;
+  background: #f2f2f7;
+  color: #1c1c1e;
+  overflow: auto;
+}
+
+.startup-panel h1 { max-width: 34rem; margin: 15vh auto 12px; }
+.startup-panel p, .startup-panel div { max-width: 34rem; margin: 12px auto; }
+.startup-panel button { margin: 4px; padding: 8px 12px; }
+.startup-panel textarea { width: 100%; margin-top: 12px; }
+.startup-panel [hidden], .startup-panel[hidden], #saveStatusRow[hidden] { display: none; }

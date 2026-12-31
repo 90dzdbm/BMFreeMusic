@@ -11,6 +11,7 @@ import { esc } from '../core/util.js';
 import { icon } from '../ui/icons.js';
 import { player } from '../core/player.js';
 import { toast, toastSuccess } from '../ui/toast.js';
+import { privateLibraryAvailable } from '../platform/private-library.js';
 
 export async function render(root, params = {}) {
   const tab = ['liked', 'playlists', 'recent', 'downloads'].includes(params.tab) ? params.tab : 'liked';
@@ -26,6 +27,7 @@ export async function render(root, params = {}) {
         <div class="view-head__actions">
           <button class="btn btn--tonal" id="newPlaylist">${icon('add')} 新建歌单</button>
           <a class="btn btn--text" href="#/transfer" data-link>${icon('transfer')} 导入外部歌单</a>
+          ${privateLibraryAvailable() ? '<a class="btn btn--text" href="#/private-library" data-link>私人音乐库</a>' : ''}
         </div>
       </div>
 
